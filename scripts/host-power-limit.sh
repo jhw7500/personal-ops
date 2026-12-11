@@ -16,7 +16,10 @@
 #   "썼다"가 아니라 "읽혀 나온 값이 목표다"만 성공으로 친다.
 #
 # 되돌리기:
-#   재부팅하면 BIOS 값(무제한)으로 돌아간다. 즉시 되돌리려면
+#   재부팅하면 BIOS 값(무제한)으로 돌아간다(유닛이 enabled 면 부팅마다 다시 건다).
+#   실험을 끝내려면 systemctl disable --now host-power-limit.service 로 유닛을 멈춘다.
+#   host-power-telemetry 타이머는 이 유닛이 활성일 때만 제한을 다시 걸므로, 유닛을 멈추지
+#   않고 값만 바꾸면 1분 안에 되돌아간다. 즉시 되돌리려면 유닛을 멈춘 뒤
 #   PL1_W=4095 PL2_W=4095 host-power-limit.sh --apply 를 root 로 실행한다.
 #
 # 사용:

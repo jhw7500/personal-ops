@@ -216,7 +216,7 @@ OS 쪽 증거가 포화된 뒤 처음 시작한 **변수 조작 실험**이다. 
   1순위가 `rapl_controller`다. 과열 때 PL1을 낮췄다가 식으면 시작 때 기억한 최대값(4095 W)으로 복구하는
   동작이 "온도 스파이크 직후 PL1만 4095" 패턴과 맞는다 — **추정**이며, 아래 조치 뒤 DRIFT가 멈추면 확정한다.
   `host-power-telemetry.sh`에 드리프트 감시를 넣어 목표와 다르면 `DRIFT`를 기록하고 root 틱에서 즉시
-  재적용한다(15:07:32 첫 자동 복구 확인). 근본 조치(sudo)는 cdev-order에서 `rapl_controller` 한 줄 제거 후
+  재적용한다(15:07:32 첫 자동 복구 확인). 감시와 재적용은 `host-power-limit.service`가 활성일 때만 한다. 근본 조치(sudo)는 cdev-order에서 `rapl_controller` 한 줄 제거 후
   thermald 재시작, 그래도 드리프트면 thermald 비활성. **실험 시작 시각은 PL1이 안정적으로 유지된 시점부터
   다시 센다** — `journalctl -t host-power-telemetry | grep -c DRIFT`로 확인.
 - **원인 확정·실험 시작 (15:46)**: `thermal-cpu-cdev-order.xml`에서 `rapl_controller`를 빼고 thermald를
@@ -227,8 +227,10 @@ OS 쪽 증거가 포화된 뒤 처음 시작한 **변수 조작 실험**이다. 
 - **쿨러 한계**: PL2 241 W만 걸린 14:43에도 1분에 스로틀 2,690회(chroma-mcp 버스트, load 18)가 났다.
   이 쿨러는 241 W도 받아 내지 못하므로 PL1 150 W 유지와 쿨러 물리 점검이 더 중요해졌다.
 - **빌드 영향**: 56초 이상 전 코어 부하는 150 W로 제한돼 Yocto 빌드 시간이 최대 10% 안팎 늘 수 있다.
-  부담이면 유닛의 `Environment=PL1_W=`만 200~241로 올린다. 재부팅 시 BIOS 값으로 원복되므로 유닛이
-  꺼져 있으면 실험도 끝난 것이다.
+  부담이면 유닛의 `Environment=PL1_W=`만 200~241로 올린다. 실험을 끝내려면
+  `systemctl disable --now host-power-limit.service`로 유닛을 멈춘다. 텔레메트리의 드리프트 재적용도 이
+  유닛이 활성일 때만 동작하므로, 유닛이 비활성이면 재부팅 뒤 BIOS 값(무제한)으로 돌아가고 실험도 끝난
+  것이다. 재부팅 없이 즉시 되돌리는 방법은 `scripts/host-power-limit.sh` 머리말에 있다.
 
 ### PMT CrashLog 경로 — 원리적으로 막힘 (재시도 불필요)
 

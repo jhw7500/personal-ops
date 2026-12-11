@@ -123,6 +123,39 @@ if [ "$up_s" -lt 86400 ]; then
     warning "uptime 이 24시간 미만이다. 최근 재부팅 원인을 확인했는지 점검해라."
 fi
 
+# #56 중단 조건: 플래시 전 24시간 안에 비정상 종료(PID 1 종료 마커 없음)가 있으면 착수하지 않는다.
+# 직전 부팅만 보면 '비정상 종료 → 짧은 부팅 → 정상 재부팅' 순서를 놓치므로 24시간 안에 끝난
+# 이전 부팅을 모두 본다. uptime 이 24시간 이상이면 이전 부팅은 모두 그 전에 끝났다.
+# 판정할 수 없으면 통과가 아니라 FAIL 이다.
+if [ "$up_s" -ge 86400 ]; then
+    ok "24시간 중단 조건: 해당 없음 (uptime 24시간 이상 — 24시간 안에 끝난 이전 부팅 없음)"
+else
+    win=$(( $(date +%s) - 86400 ))
+    abn=""; undet=""; nboot=0; off=-1
+    while :; do
+        end_s="$(journalctl -q -b "$off" -n 1 -o short-unix --no-pager 2>/dev/null | awk 'NR==1{print int($1)}')"
+        if [ -z "$end_s" ]; then undet="부팅 $off 의 마지막 기록을 읽지 못했다"; break; fi
+        [ "$end_s" -lt "$win" ] && break
+        nboot=$((nboot + 1))
+        if ! journalctl -q -b "$off" -n 40 --no-pager -o short-iso 2>/dev/null \
+            | grep -qE 'systemd\[1\]: (Shutting down|Reached target (Shutdown|Power-Off|Reboot))'; then
+            abn="${abn:+$abn, }$(date -d "@$end_s" '+%F %T')"
+        fi
+        # 이 부팅이 24시간 안에 시작됐을 때만 그 앞 부팅도 24시간 안에 끝났을 수 있다.
+        start_s="$(journalctl -q -b "$off" -o short-unix --no-pager 2>/dev/null | head -1 | awk '{print int($1)}')"
+        if [ -z "$start_s" ]; then undet="부팅 $off 의 시작 기록을 읽지 못했다"; break; fi
+        [ "$start_s" -lt "$win" ] && break
+        off=$((off - 1))
+    done
+    if [ -n "$abn" ]; then
+        bad "24시간 안에 비정상 종료가 있었다 (${abn}) — #56 중단 조건, 플래시하지 마라"
+    elif [ -n "$undet" ]; then
+        bad "24시간 중단 조건을 판정할 수 없다: ${undet} — 확인하지 못한 것은 통과가 아니다"
+    else
+        ok "24시간 중단 조건: 24시간 안에 끝난 이전 부팅 ${nboot}개 모두 정상 종료"
+    fi
+fi
+
 # BERT 는 비정상 종료 뒤 부팅에만 나타난다.
 bert_n="$(journalctl -k -b 0 --no-pager 2>/dev/null | grep -c 'BERT: .*error records' || true)"
 bert_n="${bert_n:-0}"
@@ -136,7 +169,7 @@ fi
 # ───────────────────────────────────────────── 4. 준비된 파일
 section "4. 준비된 BIOS 파일"
 
-zip_found=""
+zip_found=""; zip_ok=0
 for z in "$PREP_DIR"/bios/*.ZIP "$PREP_DIR"/bios/*.zip; do
     [ -f "$z" ] && zip_found="$z" && break
 done
@@ -146,6 +179,7 @@ if [ -n "$zip_found" ]; then
     expected="$(printf '%s' "$EXPECTED_ZIP_SHA256" | tr '[:lower:]' '[:upper:]')"
     if [ "$actual" = "$expected" ]; then
         ok "BIOS ZIP 해시 일치: $(basename "$zip_found")"
+        zip_ok=1
     else
         bad "BIOS ZIP 해시 불일치: $(basename "$zip_found")"
         note "실측: $actual"
@@ -156,15 +190,44 @@ else
     bad "BIOS ZIP 을 찾지 못했다: $PREP_DIR/bios/*.ZIP"
 fi
 
+# 플래시할 CAP 의 바이트를 해시 검증된 ZIP 안의 목표 버전 CAP 항목과 대조한다. 복구용 CAP 은
+# 같은 파일의 이름만 바꾼 사본이므로 같은 항목과 대조한다. 대조하지 못하면 확인불가로 센다.
+zip_cap_sha=""; zip_cap_why=""
+if [ "$zip_ok" -ne 1 ]; then
+    zip_cap_why="해시가 검증된 ZIP 이 없다"
+elif ! command -v unzip >/dev/null 2>&1; then
+    zip_cap_why="unzip 이 없다"
+else
+    zip_cap_entry="$(unzip -Z1 "$zip_found" 2>/dev/null | grep -iE "(^|/)[^/]*${TARGET_BIOS}[^/]*\.cap$")"
+    if [ -z "$zip_cap_entry" ] || [ "$(printf '%s\n' "$zip_cap_entry" | wc -l)" -ne 1 ]; then
+        zip_cap_why="ZIP 안에서 목표 버전 CAP 항목을 하나로 특정하지 못했다"
+    elif ! zip_cap_sha="$(unzip -p "$zip_found" "$zip_cap_entry" | sha256sum | awk '{print $1}')"; then
+        zip_cap_sha=""; zip_cap_why="ZIP 항목을 읽지 못했다: $zip_cap_entry"
+    fi
+fi
+cap_vs_zip() {  # $1=CAP 경로 → 0 일치 / 1 불일치 / 2 대조 불가
+    local s
+    [ -n "$zip_cap_sha" ] || return 2
+    s="$(sha256sum "$1" 2>/dev/null | awk '{print $1}')" || return 2
+    [ -n "$s" ] || return 2
+    [ "$s" = "$zip_cap_sha" ]
+}
+
 # maxdepth 1 이어야 한다. rollback/ 까지 훑으면 롤백용 CAP 을 본작업용으로 집는다.
 cap_main="$(find "$PREP_DIR/bios" -maxdepth 1 -iname '*.CAP' ! -iname 'PZ690P.CAP' ! -iname 'ASUS.CAP' 2>/dev/null | head -1)"
 if [ -n "$cap_main" ]; then
     cap_base="$(basename "$cap_main")"
-    if printf '%s' "$cap_base" | grep -q "$TARGET_BIOS"; then
-        ok "본작업용 CAP: $cap_base ($(stat -c %s "$cap_main") 바이트)"
-    else
+    if ! printf '%s' "$cap_base" | grep -q "$TARGET_BIOS"; then
         bad "본작업용 CAP 의 파일명에 목표 버전($TARGET_BIOS)이 없다: $cap_base"
         note "다른 버전의 CAP 을 플래시하려는 상황일 수 있다. 확인해라."
+    else
+        cap_vs_zip "$cap_main"
+        case $? in
+            0) ok "본작업용 CAP: $cap_base ($(stat -c %s "$cap_main") 바이트, 검증된 ZIP 항목과 SHA-256 일치)" ;;
+            1) bad "본작업용 CAP 내용이 검증된 ZIP 항목과 다르다: $cap_base"
+               note "ZIP 에서 다시 풀어라. 이 상태로 플래시하지 마라." ;;
+            *) unk "본작업용 CAP 내용을 ZIP 과 대조하지 못했다: $cap_base (${zip_cap_why:-CAP 을 읽지 못했다})" ;;
+        esac
     fi
 else
     bad "본작업용 CAP 파일을 찾지 못했다 (ZIP 을 풀었는가?)"
@@ -172,7 +235,13 @@ fi
 
 cap_rec="$(find "$PREP_DIR/bios" -maxdepth 1 \( -iname 'PZ690P.CAP' -o -iname 'ASUS.CAP' \) 2>/dev/null | head -1)"
 if [ -n "$cap_rec" ]; then
-    ok "복구용 CAP: $(basename "$cap_rec")"
+    cap_vs_zip "$cap_rec"
+    case $? in
+        0) ok "복구용 CAP: $(basename "$cap_rec") (검증된 ZIP 항목과 SHA-256 일치)" ;;
+        1) bad "복구용 CAP 내용이 검증된 ZIP 항목과 다르다: $(basename "$cap_rec")"
+           note "ZIP 의 CAP 을 다시 복사해 이름을 바꿔라." ;;
+        *) unk "복구용 CAP 내용을 ZIP 과 대조하지 못했다: $(basename "$cap_rec") (${zip_cap_why:-CAP 을 읽지 못했다})" ;;
+    esac
 else
     bad "복구용 CAP(PZ690P.CAP 또는 ASUS.CAP)이 없다"
     note "이 보드는 BIOS FlashBack 미지원이다. CrashFree BIOS 3 가 유일한 복구 수단이고,"
