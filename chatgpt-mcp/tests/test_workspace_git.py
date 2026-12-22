@@ -289,6 +289,22 @@ class WorkspaceGitTest(unittest.TestCase):
         self.assertEqual(run_git(bare, "rev-parse", "refs/heads/feature/test").strip(),
                          run_git(self.repo, "rev-parse", "HEAD").strip())
 
+    def test_push_card_rejects_history_that_differs_from_the_plan(self):
+        # With an active workspace policy the card must compare the recomputed
+        # outgoing history with the prepared plan, exactly as execute() does.
+        self.remote_at_head()
+        self.repo.joinpath("normal.txt").write_text("SAFE_OUTGOING\n")
+        run_git(self.repo, "add", "normal.txt")
+        run_git(self.repo, "commit", "-m", "safe outgoing")
+        plan = self.prepare_push()
+        cards = GitApprovals(self.workflows, trusted_runtime=lambda: "a" * 64)
+        changed = {"commit_count": 1, "path_count": 2, "path_manifest_sha256": "0" * 64}
+        with mock.patch.object(self.workflows, "_validate_outgoing_history", return_value=changed):
+            with self.assertRaisesRegex(ValueError, "history changed"):
+                cards.open("repo", plan["operation_id"])
+        opened = cards.open("repo", plan["operation_id"])
+        self.assertTrue(opened["structuredContent"]["approval_required"])
+
     def test_new_branch_push_requires_real_remote_main_and_ancestry(self):
         bare = self.temp / "remote-empty.git"
         run_git(self.temp, "init", "--bare", str(bare))

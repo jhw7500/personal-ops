@@ -223,7 +223,14 @@ class HostCommandOperations:
                 and state.get("termination_verified") is not True)
 
     def _retire_stale_unstarted_approval(self, state):
-        if state["state"] != "approved":
+        # A stale, unstarted pending card cannot be approved or cancelled by
+        # the app: both UI callbacks revalidate its frozen source. Without
+        # retiring it, the project stays HOST_COMMAND_PROJECT_BUSY until the
+        # seven-day timeout. Retire only verified-stale unstarted approvals,
+        # never a queued/running or outcome-unknown external operation.
+        if state["state"] not in {"pending_host_approval", "approved"}:
+            return False
+        if state.get("started_at") is not None or state.get("execution_identity") is not None:
             return False
         try:
             self.profiles.verify_frozen(state["frozen"])

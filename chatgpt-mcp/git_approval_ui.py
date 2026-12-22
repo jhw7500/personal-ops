@@ -21,7 +21,7 @@ import uuid
 import host_access
 from host_runtime_config import HostRuntimeError, private_dir
 from host_runtime_operations import _lock, _read_private_json, _save_private_json, _timestamp
-from git_workflows import EMPTY_TREE, _json_bytes, _sha256, _utcnow
+from git_workflows import _json_bytes, _sha256, _utcnow
 
 UI_URI = "ui://git-operations/approval-v1.html"
 _ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -134,10 +134,8 @@ class GitApprovals:
                 if _sha256(message.read_bytes()) != imm["message_sha256"]:
                     raise HostRuntimeError("GIT_CARD_STALE")
             elif workspace is not None:
-                self.git._validate_outgoing_history(
-                    workspace, project, root,
-                    imm["remote_head"] or imm.get("base_head") or EMPTY_TREE,
-                    imm["snapshot"]["head"])
+                self.git._revalidate_prepared_push_history(
+                    workspace, project, root, imm)
             if self.git._snapshot(root, imm.get("paths", ())) != imm["snapshot"]:
                 raise HostRuntimeError("GIT_CARD_STALE")
         approved = self._receipt_approved(project, operation_id, plan)
