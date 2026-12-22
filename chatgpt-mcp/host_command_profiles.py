@@ -71,6 +71,8 @@ def _file_digest(path: Path, *, executable: bool = False,
         try:
             if stat.S_ISLNK(current.lstat().st_mode):
                 _invalid()
+        except FileNotFoundError:
+            raise HostRuntimeError("HOST_COMMAND_EXECUTABLE_CHANGED") from None
         except OSError:
             raise HostRuntimeError("HOST_COMMAND_SOURCE_UNAVAILABLE") from None
     descriptors: list[int] = []
@@ -154,6 +156,8 @@ def _repo_input_digest(root: Path, relative: str) -> str:
         return digest.hexdigest()
     except HostRuntimeError:
         raise
+    except FileNotFoundError:
+        raise HostRuntimeError("HOST_COMMAND_INPUT_CHANGED") from None
     except OSError:
         raise HostRuntimeError("INVALID_HOST_COMMAND_CONFIG") from None
     finally:
@@ -217,6 +221,8 @@ def _secure_project_dir(root: Path, relative: str) -> Path:
         if not candidate.resolve(strict=True).is_relative_to(root.resolve(strict=True)):
             _invalid()
         return candidate
+    except FileNotFoundError:
+        raise HostRuntimeError("HOST_COMMAND_PLAN_STALE") from None
     except OSError:
         raise HostRuntimeError("HOST_COMMAND_SOURCE_UNAVAILABLE") from None
 

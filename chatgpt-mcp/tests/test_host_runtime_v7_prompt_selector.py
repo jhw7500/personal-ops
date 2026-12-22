@@ -86,6 +86,20 @@ class PromptVersionComposePolicyTest(unittest.TestCase):
         self.check(lambda x: x["services"]["worker"]["environment"].update(
             {"READING_TEST_PROMPT_VERSION": "tarot-grounded.v7"}), allowed=False)
 
+    def test_rewarded_ads_selector_disabled_only(self):
+        # Legacy TEST deployment cannot activate SDK rewarded ads without
+        # coordinated API/AIT compatibility, schema and separately approved gates.
+        self.check(lambda x: x["services"]["api"]["environment"].update(
+            {"READING_REWARDED_ADS_MODE": "disabled"}))
+        for value in ("sdk-test", "live", "", None, True, 1, [], {}, "disabled "):
+            with self.subTest(value=value):
+                self.check(lambda x, v=value: x["services"]["api"]["environment"].update(
+                    {"READING_REWARDED_ADS_MODE": v}), allowed=False)
+
+    def test_rewarded_ads_selector_only_in_api(self):
+        self.check(lambda x: x["services"]["worker"]["environment"].update(
+            {"READING_REWARDED_ADS_MODE": "disabled"}), allowed=False)
+
     def test_unrelated_api_key_rejected(self):
         self.check(lambda x: x["services"]["api"]["environment"].update(
             {"UNREVIEWED_OPTION": "true"}), allowed=False)

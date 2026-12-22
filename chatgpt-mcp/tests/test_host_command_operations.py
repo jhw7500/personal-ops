@@ -63,9 +63,13 @@ class HostCommandOperationsTests(unittest.IsolatedAsyncioTestCase):
         self.config_data = {"version": 1, "enabled": True, "profiles": {"test-upload": self.profile}}
         self.save_config()
         self.runner = SafeFakeRunner()
+        # Never auto-discover the live installation Workspace Authority during
+        # synthetic fake-publisher tests. Use one private, owned fixture.
+        self._workspace = self.active_workspace()
         self.ops = HostCommandOperations(
             {"tossApp": self.project}, config_path=self.config,
             state_dir=self.root / "state", runner=self.runner, test_only=True,
+            workspace=self._workspace,
         )
 
     def save_config(self):
@@ -73,6 +77,10 @@ class HostCommandOperationsTests(unittest.IsolatedAsyncioTestCase):
         self.config.chmod(0o600)
 
     def active_workspace(self):
+        # Called by lane tests too: retain the same fixture and authority epoch.
+        existing = getattr(self, "_workspace", None)
+        if existing is not None:
+            return existing
         owner = self.root / "workspace-owner"
         owner.mkdir(mode=0o700)
         policy = owner / "policy.json"
@@ -86,6 +94,7 @@ class HostCommandOperationsTests(unittest.IsolatedAsyncioTestCase):
             config_path=policy)
         snapshot = workspace.policy.load(required=True)
         workspace.authority.initialize(snapshot.digest, {"f" * 64: 1})
+        self._workspace = workspace
         return workspace
 
     def err(self, code, call):
@@ -260,6 +269,90 @@ class HostCommandOperationsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ops._begin("tossApp", old["operation_id"])["state"], "expired")
         self.assertEqual(self.runner.calls, 0)
 
+    def test_new_prepare_retires_stale_unstarted_pending_card(self):
+        old = self.plan("stale-pending-card")
+        self.assertEqual(self.ops.get("tossApp", old["operation_id"])["state"], "pending_host_approval")
+        self.artifact.write_bytes(b"CHANGED-WHILE-CARD-PENDING")
+        self.config_data["profiles"]["test-upload"]["inputs"]["build/out.ait"] = digest(
+            self.artifact.read_bytes())
+        self.save_config()
+
+        replacement = self.plan("new-after-pending-stale")
+        retired = self.ops.get("tossApp", old["operation_id"])
+        self.assertEqual((retired["state"], retired["phase"], retired["code"]),
+                         ("expired", "APPROVAL", "HOST_COMMAND_PLAN_STALE"))
+        self.assertNotEqual(replacement["operation_id"], old["operation_id"])
+        self.err("PLAN_EXPIRED", lambda: self.approve(old))
+        self.assertEqual(self.runner.calls, 0)
+
+    def assert_missing_target_releases_project(self, remove, code):
+        other = self.root / "other-tool"
+        other.write_bytes(b"#!/bin/sh\nexit 0\n")
+        other.chmod(0o700)
+        self.config_data["profiles"]["other-tool"] = {
+            **self.profile, "label": "Other read-only tool", "executable": str(other),
+            "executable_sha256": digest(other.read_bytes()), "cwd": ".",
+            "effect": "read_only", "inputs": {},
+        }
+        self.save_config()
+        old = self.plan("card-before-removal")
+        remove()
+        replacement = self.ops.prepare("tossApp", "other-tool", "plan-after-removal")
+        retired = self.ops.get("tossApp", old["operation_id"])
+        self.assertEqual((retired["state"], retired["phase"], retired["code"]),
+                         ("expired", "APPROVAL", code))
+        self.assertEqual(replacement["state"], "pending_host_approval")
+        self.err("PLAN_EXPIRED", lambda: self.approve(old))
+        self.assertEqual(self.runner.calls, 0)
+
+    def test_new_prepare_retires_card_whose_input_was_deleted(self):
+        self.assert_missing_target_releases_project(
+            self.artifact.unlink, "HOST_COMMAND_INPUT_CHANGED")
+
+    def test_new_prepare_retires_card_whose_executable_was_deleted(self):
+        self.assert_missing_target_releases_project(
+            self.script.unlink, "HOST_COMMAND_EXECUTABLE_CHANGED")
+
+    def test_new_prepare_retires_card_whose_working_directory_was_deleted(self):
+        work = self.project / "work"
+        work.mkdir()
+        self.profile["cwd"] = "work"
+        self.assert_missing_target_releases_project(work.rmdir, "HOST_COMMAND_PLAN_STALE")
+
+    def test_new_prepare_retires_card_whose_profile_was_removed(self):
+        def remove():
+            del self.config_data["profiles"]["test-upload"]
+            self.save_config()
+        self.assert_missing_target_releases_project(remove, "HOST_COMMAND_PROFILE_NOT_FOUND")
+
+    def test_failed_new_prepare_keeps_the_existing_card(self):
+        old = self.plan("card-before-failed-prepare")
+        original = self.artifact.read_bytes()
+        self.artifact.write_bytes(b"TEMPORARY-BUILD-OUTPUT")
+        self.err("HOST_COMMAND_INPUT_CHANGED", lambda: self.plan("prepare-that-fails"))
+        self.artifact.write_bytes(original)
+        self.assertTrue(self.approve(old)["approved"])
+        self.assertEqual(self.runner.calls, 0)
+
+    def test_new_prepare_keeps_valid_pending_card_blocking(self):
+        old = self.plan("unchanged-pending-card")
+        self.err("HOST_COMMAND_PROJECT_BUSY",
+                 lambda: self.plan("must-not-override-pending"))
+        self.assertEqual(self.ops.get("tossApp", old["operation_id"])["state"],
+                         "pending_host_approval")
+        self.assertEqual(self.runner.calls, 0)
+
+    def test_new_prepare_does_not_retire_pending_when_source_check_is_uncertain(self):
+        old = self.plan("uncertain-pending-check")
+        with mock.patch.object(
+                self.ops.profiles, "verify_frozen",
+                side_effect=HostRuntimeError("HOST_COMMAND_CONFIG_UNAVAILABLE")):
+            self.err("HOST_COMMAND_CONFIG_UNAVAILABLE",
+                     lambda: self.plan("uncertain-pending-replacement"))
+        self.assertEqual(self.ops.get("tossApp", old["operation_id"])["state"],
+                         "pending_host_approval")
+        self.assertEqual(self.runner.calls, 0)
+
     def test_new_prepare_keeps_unchanged_approved_command_blocking(self):
         old = self.plan("unchanged-approved-command")
         self.approve(old)
@@ -337,6 +430,7 @@ class HostCommandOperationsTests(unittest.IsolatedAsyncioTestCase):
             state_dir=self.root / "state", runner=SafeFakeRunner(), test_only=True,
             scope_inspector=lambda identity: {"termination_verified": empty},
             scope_finisher=finisher,
+            workspace=self._workspace,
         )
 
     def test_restart_recovers_lease_free_completed_scope_without_reexecuting(self):

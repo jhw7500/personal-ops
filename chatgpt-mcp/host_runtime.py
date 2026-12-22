@@ -805,6 +805,13 @@ class HostRuntime:
             }:
                 raise HostRuntimeError("WRONG_COMPOSE_CONFIG")
             allowed_environment["api"].add("READING_TEST_PROMPT_VERSION")
+        if isinstance(api_environment, dict) and "READING_REWARDED_ADS_MODE" in api_environment:
+            # New TEST Compose parameter is source-controlled. This legacy deploy
+            # gate only authorizes the inert default. SDK test activation needs
+            # separate reviewed API/AIT compatibility and database approvals.
+            if api_environment["READING_REWARDED_ADS_MODE"] != "disabled":
+                raise HostRuntimeError("WRONG_COMPOSE_CONFIG")
+            allowed_environment["api"].add("READING_REWARDED_ADS_MODE")
         if any(not isinstance(services[name].get("environment"), dict)
                or set(services[name]["environment"]) != allowed
                for name, allowed in allowed_environment.items()):

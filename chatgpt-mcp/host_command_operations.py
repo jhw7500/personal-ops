@@ -223,14 +223,21 @@ class HostCommandOperations:
                 and state.get("termination_verified") is not True)
 
     def _retire_stale_unstarted_approval(self, state):
-        if state["state"] != "approved":
+        # A stale, unstarted pending card cannot be approved or cancelled by
+        # the app: both UI callbacks revalidate its frozen source. Without
+        # retiring it, the project stays HOST_COMMAND_PROJECT_BUSY until the
+        # seven-day timeout. Retire only verified-stale unstarted approvals,
+        # never a queued/running or outcome-unknown external operation.
+        if state["state"] not in {"pending_host_approval", "approved"}:
+            return False
+        if state.get("started_at") is not None or state.get("execution_identity") is not None:
             return False
         try:
             self.profiles.verify_frozen(state["frozen"])
         except HostRuntimeError as exc:
             if exc.code not in {
                     "HOST_COMMAND_INPUT_CHANGED", "HOST_COMMAND_EXECUTABLE_CHANGED",
-                    "HOST_COMMAND_PLAN_STALE"}:
+                    "HOST_COMMAND_PROFILE_NOT_FOUND", "HOST_COMMAND_PLAN_STALE"}:
                 raise
             state.update(state="expired", phase="APPROVAL", code=exc.code,
                          finished_at=_now().isoformat())
@@ -284,13 +291,15 @@ class HostCommandOperations:
                     if existing["request_digest"] != request_digest:
                         raise HostRuntimeError("REQUEST_ID_CONFLICT")
                     return self._public(self._refresh(existing))
+            # Resolve the new plan first: a request that cannot be planned must
+            # not expire a card the owner may still approve.
+            frozen = self.profiles.freeze(project, profile_id)
             for existing in states:
                 if existing["project"] == project:
                     self._retire_stale_unstarted_approval(self._refresh(existing))
             if any(x["project"] == project and self._blocked(self._refresh(x))
                    for x in states):
                 raise HostRuntimeError("HOST_COMMAND_PROJECT_BUSY")
-            frozen = self.profiles.freeze(project, profile_id)
             ident = secrets.token_hex(16)
             now = _now()
             state = {
