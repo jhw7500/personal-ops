@@ -237,7 +237,7 @@ class HostCommandOperations:
         except HostRuntimeError as exc:
             if exc.code not in {
                     "HOST_COMMAND_INPUT_CHANGED", "HOST_COMMAND_EXECUTABLE_CHANGED",
-                    "HOST_COMMAND_PLAN_STALE"}:
+                    "HOST_COMMAND_PROFILE_NOT_FOUND", "HOST_COMMAND_PLAN_STALE"}:
                 raise
             state.update(state="expired", phase="APPROVAL", code=exc.code,
                          finished_at=_now().isoformat())
@@ -291,13 +291,15 @@ class HostCommandOperations:
                     if existing["request_digest"] != request_digest:
                         raise HostRuntimeError("REQUEST_ID_CONFLICT")
                     return self._public(self._refresh(existing))
+            # Resolve the new plan first: a request that cannot be planned must
+            # not expire a card the owner may still approve.
+            frozen = self.profiles.freeze(project, profile_id)
             for existing in states:
                 if existing["project"] == project:
                     self._retire_stale_unstarted_approval(self._refresh(existing))
             if any(x["project"] == project and self._blocked(self._refresh(x))
                    for x in states):
                 raise HostRuntimeError("HOST_COMMAND_PROJECT_BUSY")
-            frozen = self.profiles.freeze(project, profile_id)
             ident = secrets.token_hex(16)
             now = _now()
             state = {

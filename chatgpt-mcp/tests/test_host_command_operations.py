@@ -285,6 +285,55 @@ class HostCommandOperationsTests(unittest.IsolatedAsyncioTestCase):
         self.err("PLAN_EXPIRED", lambda: self.approve(old))
         self.assertEqual(self.runner.calls, 0)
 
+    def assert_missing_target_releases_project(self, remove, code):
+        other = self.root / "other-tool"
+        other.write_bytes(b"#!/bin/sh\nexit 0\n")
+        other.chmod(0o700)
+        self.config_data["profiles"]["other-tool"] = {
+            **self.profile, "label": "Other read-only tool", "executable": str(other),
+            "executable_sha256": digest(other.read_bytes()), "cwd": ".",
+            "effect": "read_only", "inputs": {},
+        }
+        self.save_config()
+        old = self.plan("card-before-removal")
+        remove()
+        replacement = self.ops.prepare("tossApp", "other-tool", "plan-after-removal")
+        retired = self.ops.get("tossApp", old["operation_id"])
+        self.assertEqual((retired["state"], retired["phase"], retired["code"]),
+                         ("expired", "APPROVAL", code))
+        self.assertEqual(replacement["state"], "pending_host_approval")
+        self.err("PLAN_EXPIRED", lambda: self.approve(old))
+        self.assertEqual(self.runner.calls, 0)
+
+    def test_new_prepare_retires_card_whose_input_was_deleted(self):
+        self.assert_missing_target_releases_project(
+            self.artifact.unlink, "HOST_COMMAND_INPUT_CHANGED")
+
+    def test_new_prepare_retires_card_whose_executable_was_deleted(self):
+        self.assert_missing_target_releases_project(
+            self.script.unlink, "HOST_COMMAND_EXECUTABLE_CHANGED")
+
+    def test_new_prepare_retires_card_whose_working_directory_was_deleted(self):
+        work = self.project / "work"
+        work.mkdir()
+        self.profile["cwd"] = "work"
+        self.assert_missing_target_releases_project(work.rmdir, "HOST_COMMAND_PLAN_STALE")
+
+    def test_new_prepare_retires_card_whose_profile_was_removed(self):
+        def remove():
+            del self.config_data["profiles"]["test-upload"]
+            self.save_config()
+        self.assert_missing_target_releases_project(remove, "HOST_COMMAND_PROFILE_NOT_FOUND")
+
+    def test_failed_new_prepare_keeps_the_existing_card(self):
+        old = self.plan("card-before-failed-prepare")
+        original = self.artifact.read_bytes()
+        self.artifact.write_bytes(b"TEMPORARY-BUILD-OUTPUT")
+        self.err("HOST_COMMAND_INPUT_CHANGED", lambda: self.plan("prepare-that-fails"))
+        self.artifact.write_bytes(original)
+        self.assertTrue(self.approve(old)["approved"])
+        self.assertEqual(self.runner.calls, 0)
+
     def test_new_prepare_keeps_valid_pending_card_blocking(self):
         old = self.plan("unchanged-pending-card")
         self.err("HOST_COMMAND_PROJECT_BUSY",

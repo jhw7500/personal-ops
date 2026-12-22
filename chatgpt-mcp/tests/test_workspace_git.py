@@ -305,6 +305,31 @@ class WorkspaceGitTest(unittest.TestCase):
         opened = cards.open("repo", plan["operation_id"])
         self.assertTrue(opened["structuredContent"]["approval_required"])
 
+    def test_large_push_card_accepts_history_above_the_ordinary_path_limit(self):
+        # The net change stays small, but the history touches more paths than an
+        # ordinary push allows. The card must apply the plan's large-push limit.
+        self.remote_at_head()
+        names = [f"large-{index:03d}.txt" for index in range(git_workflows.MAX_PUSH_PATHS + 1)]
+        for name in names:
+            self.repo.joinpath(name).write_text(f"{name}\n")
+        run_git(self.repo, "add", *names)
+        run_git(self.repo, "commit", "-m", "add many files")
+        run_git(self.repo, "rm", "-q", *names[1:])
+        run_git(self.repo, "commit", "-m", "drop most of them")
+        plan = self.workflows.prepare({
+            "project": "repo", "action": "push", "branch": "feature/test",
+            "new_branch": False, "large_push": True,
+        })
+        self.assertEqual(plan["outgoing_path_count"], len(names))
+        cards = GitApprovals(self.workflows, trusted_runtime=lambda: "a" * 64)
+        opened = cards.open("repo", plan["operation_id"])
+        confirmation = cards.confirm(
+            "repo", plan["operation_id"],
+            card_id=opened["structuredContent"]["card_id"],
+            confirmation_token=opened["_meta"]["git_confirmation"],
+        )
+        self.assertTrue(confirmation["structuredContent"]["receipt_verified"])
+
     def test_new_branch_push_requires_real_remote_main_and_ancestry(self):
         bare = self.temp / "remote-empty.git"
         run_git(self.temp, "init", "--bare", str(bare))

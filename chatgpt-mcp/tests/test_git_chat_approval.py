@@ -165,36 +165,6 @@ class GitChatApprovalTest(unittest.TestCase):
                          "execute_git_operation")
         self.assertTrue(self.git._receipt_path("repo",push["operation_id"]).is_file())
 
-    def test_large_push_card_revalidates_129_paths_and_issues_exact_receipt(self):
-        # Existing small commit is executed first; large-push approval must use
-        # the same bounded 2048-path manifest gate as the Git executor.
-        self.cards.confirm("repo", self.plan["operation_id"], **self.args(self.open()))
-        self.git.execute({"project": "repo", "operation_id": self.plan["operation_id"]})
-        bare = self.root / "large-remote.git"
-        run_git(self.root, "init", "--bare", str(bare))
-        run_git(self.repo, "remote", "add", "origin", str(bare))
-        run_git(self.repo, "push", "origin", "feature/test")
-        for index in range(129):
-            (self.repo / f"large-{index:03d}.txt").write_text(f"{index}\n")
-        run_git(self.repo, "add", ".")
-        run_git(self.repo, "commit", "-m", "large fixture")
-        push = self.git.prepare({
-            "project": "repo", "action": "push", "branch": "feature/test",
-            "new_branch": False, "large_push": True,
-        })
-        self.assertTrue(push["large_push"])
-        self.assertEqual(push["outgoing_path_count"], 129)
-        opened = self.cards.open("repo", push["operation_id"])
-        public = opened["structuredContent"]
-        self.assertTrue(public["large_push"])
-        self.assertEqual(public["outgoing_path_count"], 129)
-        self.assertEqual(public["outgoing_path_manifest_sha256"],
-                         push["outgoing_path_manifest_sha256"])
-        self.assertTrue(public["approval_required"])
-        confirmed = self.cards.confirm("repo", push["operation_id"], **self.args(opened))
-        self.assertTrue(confirmed["structuredContent"]["receipt_verified"])
-        self.assertTrue(self.git._receipt_path("repo", push["operation_id"]).is_file())
-
     def test_pr_handoff_cannot_be_chat_approved(self):
         pr=self.git.prepare({"project":"repo","action":"pr","title":"Fixture",
                              "body":"Draft","base":"main"})
