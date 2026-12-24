@@ -11,6 +11,8 @@ Claude Code episodic-memory + opencode SQLite에서 전일 세션을 긁어와 �
     resolution commit을 표시
   - Claude Code 세션마다 첫 메시지 300자와 마지막 답변의 끝 300자를 모델에 준다. 같은 문구로 여러 번
     시작한 세션은 한 줄로 묶고 가장 늦은 세션의 답변을 쓴다. claude-mem 내부 세션은 뺀다
+  - 입력이 한도(`SESSION_SUMMARY_MAX_INPUT_BYTES`)를 넘으면 마지막 답변을 150자로 줄이고, 그래도 넘으면
+    답변을 뺀 다음 첫 메시지를 200자로 줄인다. 그래도 넘으면 모델을 부르지 않고 실패로 기록한다
   - 기본값은 이 서버의 세션만 요약하고 날짜 제목 아래에 `> 이 서버 작업만 포함`을 적는다.
     `REMOTE_HOSTS`에 호스트를 지정해 동기화에 성공한 날에는 이 줄을 적지 않는다
 - **재시도 모드** (`retry` 인자): `logs/summary.log`에 오늘 요약을 저장한 기록이 있으면 모델을

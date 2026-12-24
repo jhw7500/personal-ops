@@ -383,7 +383,7 @@ fi
 CC_CONTEXT=""
 if [[ "$INCLUDE_CC" == "1" ]]; then
     CC_RAW=$(python3 - <<PYEOF 2>>"$LOGFILE" || true
-import os, json, glob, re
+import os, json, glob, re, sys
 from datetime import datetime, timezone, timedelta
 
 SOURCES = [
@@ -499,6 +499,8 @@ for key, s in sessions.items():
     else:
         g['count'] += 1
 
+# 깨진 문자 하나 때문에 나머지 세션이 빠지지 않게 한다.
+sys.stdout.reconfigure(errors='replace')
 print("upd\tdirectory\tcount\tsession_id\tfirst_msg\tlast_reply")
 for gkey, g in sorted(groups.items(), key=lambda v: v[1]['ts'], reverse=True):
     last_reply = group_replies.get(gkey, (None, '(없음)'))[1]
@@ -620,7 +622,21 @@ if [[ "$RESOLUTION_TRACKING" == "1" ]]; then
     fi
 fi
 
-PROMPT=$(cat <<PROMPT_END
+# 세션 목록의 첫 메시지는 앞 $1자, 마지막 답변은 끝 $2자만 남긴다.
+shorten_sessions() {
+    python3 -c '
+import sys
+first, reply = int(sys.argv[1]), int(sys.argv[2])
+for number, line in enumerate(sys.stdin):
+    cells = line.rstrip("\n").split("\t")
+    if number:
+        cells[-2:] = [cells[-2][:first], cells[-1][-reply:] if reply else ""]
+    print("\t".join(cells))
+' "$1" "$2"
+}
+
+build_prompt() {
+    cat <<PROMPT_END
 당신은 업무 세션 정리 비서입니다. 오늘: ${DATE}, 검색 시작일: ${SEARCH_FROM}
 
 네 종류의 사실 컨텍스트가 사전 추출되어 아래에 제공됩니다. 추가 도구 호출 없이 이 컨텍스트만으로 종합 요약하세요.
@@ -692,9 +708,21 @@ ${RESOLUTION_CONTEXT:-(이전 미완료 항목 없음 또는 추적 비활성)}
 ### 기술 메모
 세션 중 발견된 중요한 기술 사항 (없으면 생략).
 PROMPT_END
-)
+}
 
+PROMPT=$(build_prompt)
 PROMPT_BYTES=$(LC_ALL=C printf '%s' "$PROMPT" | wc -c | tr -d ' ')
+# 세션이 많은 날에도 요약이 빠지지 않도록, 한도를 넘으면 마지막 답변부터 줄인다.
+for lengths in "300 150" "300 0" "200 0"; do
+    if (( PROMPT_BYTES <= MAX_INPUT_BYTES )) || [[ -z "$CC_CONTEXT" ]]; then
+        break
+    fi
+    read -r first_chars reply_chars <<< "$lengths"
+    CC_CONTEXT=$(printf '%s\n' "$CC_CONTEXT" | shorten_sessions "$first_chars" "$reply_chars")
+    PROMPT=$(build_prompt)
+    echo "[$DATE] 입력이 한도를 넘어 세션 목록을 줄임 input_bytes=${PROMPT_BYTES} 첫 메시지=${first_chars}자 마지막 답변=${reply_chars}자" >> "$LOGFILE"
+    PROMPT_BYTES=$(LC_ALL=C printf '%s' "$PROMPT" | wc -c | tr -d ' ')
+done
 if (( PROMPT_BYTES > MAX_INPUT_BYTES )); then
     echo "[$DATE] Claude 호출 생략 class=input-limit input_bytes=${PROMPT_BYTES} max_input_bytes=${MAX_INPUT_BYTES}" >> "$LOGFILE"
     append_failure_summary input-limit

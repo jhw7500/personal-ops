@@ -943,6 +943,75 @@ test_rotate_succeeds_without_the_copy_disk() {
     assert_contains "${case_dir}/module/logs/summary.log" '아카이브 사본 실패'
 }
 
+# 긴 세션 40건을 만든다. 표식은 첫 메시지의 200자·300자 자리와 마지막 답변의 끝 300자·150자 자리에 있다.
+write_long_sessions() {
+    mkdir -p "$1/work"
+    python3 - "$1/work" "$(date -d yesterday +%Y-%m-%d)" <<'PY'
+import json, sys
+from pathlib import Path
+root, day = Path(sys.argv[1]), sys.argv[2]
+for i in range(40):
+    first = f"F{i:02d}" + "가" * 180 + "AT200" + "나" * 106 + "AT300X"
+    reply = "다" * 200 + "R300" + "다" * 146 + "R150" + "라" * 141 + f"END{i:02d}"
+    assert len(first) == 300 and len(reply) == 500
+    lines = [{"type": kind, "timestamp": f"{day}T10:{i:02d}:{sec}+09:00", "sessionId": f"long-{i:02d}",
+              "cwd": "/work/demo", "message": {"content": [{"type": "text", "text": text}]}}
+             for kind, sec, text in (("user", "00", first), ("assistant", "30", reply))]
+    (root / f"{i:02d}.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines))
+PY
+}
+
+test_summary_shortens_sessions_before_the_input_limit() {
+    local case_dir limit want got marker
+    # 한도 / 입력에 남아야 하는 R300 R150 END AT200 AT300X 개수
+    while read -r limit want; do
+        case_dir=$(new_case)
+        write_long_sessions "${case_dir}/cc-projects" || return 1
+        TEST_INCLUDE_CC=1 run_session_summary "$case_dir" success "$limit" >/dev/null 2>&1 || return 1
+        assert_equals 1 "$(call_count "${case_dir}/calls")" "calls at limit ${limit}" || return 1
+        got=""
+        for marker in R300 R150 'END[0-9][0-9]' AT200 AT300X; do
+            got+="$(grep -oE "$marker" "${case_dir}/calls" | wc -l) "
+        done
+        assert_equals "$want" "${got% }" "markers at limit ${limit}" || return 1
+    done <<'CASES'
+100000 40 40 40 40 40
+65536 0 40 40 40 40
+50000 0 0 0 40 40
+40000 0 0 0 40 0
+CASES
+    assert_contains "${case_dir}/module/logs/summary.log" '입력이 한도를 넘어 세션 목록을 줄임' || return 1
+
+    case_dir=$(new_case)
+    write_long_sessions "${case_dir}/cc-projects" || return 1
+    TEST_INCLUDE_CC=1 run_session_summary "$case_dir" success 20000 >/dev/null 2>&1 || return 1
+    assert_equals 0 "$(call_count "${case_dir}/calls")" "calls when shortening is not enough" || return 1
+    assert_contains "${case_dir}/module/logs/summary.log" 'class=input-limit'
+}
+
+test_summary_keeps_sessions_after_a_broken_character() {
+    local case_dir day
+    case_dir=$(new_case)
+    day=$(date -d yesterday +%Y-%m-%d)
+    mkdir -p "${case_dir}/cc-projects/work"
+    # 목록은 늦은 세션부터 쓴다. 깨진 문자가 든 줄에서 멈추면 이른 세션이 사라진다.
+    python3 - "${case_dir}/cc-projects/work" "$day" <<'PY' || return 1
+import json, sys
+from pathlib import Path
+root, day = Path(sys.argv[1]), sys.argv[2]
+for name, hour, reply in (("later", 15, "잘린 문자 \ud83d LATER-REPLY"), ("early", 9, "EARLY-REPLY")):
+    lines = [{"type": kind, "timestamp": f"{day}T{hour:02d}:{minute}:00+09:00", "sessionId": name,
+              "cwd": "/work/demo", "message": {"content": [{"type": "text", "text": text}]}}
+             for kind, minute, text in (("user", "00", name), ("assistant", "10", reply))]
+    (root / f"{name}.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines))
+PY
+
+    TEST_INCLUDE_CC=1 run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+
+    assert_contains "${case_dir}/calls" 'LATER-REPLY' || return 1
+    assert_contains "${case_dir}/calls" 'EARLY-REPLY'
+}
+
 test_summary_rejects_oversized_prompt_without_model_call() {
     local case_dir
     case_dir=$(new_case)
@@ -1336,6 +1405,8 @@ run_test test_summary_recovers_open_item_from_latest_archive_after_rotate
 run_test test_summary_rejects_invalid_tracking_config_before_rotate
 run_test test_summary_selects_prior_archive_by_period_not_mtime
 run_test test_summary_input_has_last_replies_and_no_internal_sessions
+run_test test_summary_shortens_sessions_before_the_input_limit
+run_test test_summary_keeps_sessions_after_a_broken_character
 run_test test_summary_and_rotate_drop_old_and_closed_items
 run_test test_rotate_copies_every_archive
 run_test test_rotate_succeeds_without_the_copy_disk
