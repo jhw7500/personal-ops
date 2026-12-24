@@ -1,0 +1,58 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Repository Tests
+    # ubuntu-latest 는 가리키는 버전이 바뀌므로 버전을 고정한다.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap iw jq
+
+      # quota-aware cron 과 wlan watchdog 테스트의 bwrap 은 일반 사용자의 user namespace 가 필요하다.
+      - name: Allow bwrap to create user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      # 앞 테스트가 실패해도 나머지를 모두 실행한다. 하나라도 실패하면 이 작업은 실패한다.
+      - name: claude-token-sync
+        run: bash claude-token-sync/tests/test-token-sync.sh
+
+      # 실제 미러 저장소가 필요한 검사는 여기서 SKIP 으로 표시된다. 빌드서버에서만 실행된다.
+      - name: mirror-sync
+        if: ${{ !cancelled() }}
+        run: bash mirror-sync/tests/mirror-sync-test.sh
+
+      - name: quota-aware cron
+        if: ${{ !cancelled() }}
+        run: bash tests/test-quota-aware-cron.sh
+
+      - name: resolution tracker
+        if: ${{ !cancelled() }}
+        run: python3 tests/test-resolution-tracker.py
+
+      - name: ssh issue reminder
+        if: ${{ !cancelled() }}
+        run: python3 tests/test-ssh-issue-reminder.py
+
+      - name: wlan watchdog
+        if: ${{ !cancelled() }}
+        run: bash tests/test-wlan-watchdog.sh
