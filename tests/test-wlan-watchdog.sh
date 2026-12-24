@@ -39,10 +39,13 @@ while read -r at action; do
             echo 0bda > "$FAKE/usb/1-1/idVendor"
             echo c812 > "$FAKE/usb/1-1/idProduct"
             echo 1 > "$FAKE/usb/1-1/authorized"
+            # 커널은 꽂을 때마다 새 장치 번호를 준다
+            echo x >> "$FAKE/plugs"
+            wc -l < "$FAKE/plugs" > "$FAKE/usb/1-1/devnum"
             ;;
         unplug) rm -rf "$FAKE/usb/1-1"; echo down > "$FAKE/net/wlan0/operstate" ;;
         linkup) echo up > "$FAKE/net/wlan0/operstate" ;;
-        fwerror) : > "$FAKE/fwerror" ;;
+        fwerror) printf '%s\n' $(( START_EPOCH + at )) >> "$FAKE/fwerror" ;;
         end) kill "$PPID"; exit 0 ;;
     esac
     sed -i 1d "$FAKE/events"
@@ -65,12 +68,24 @@ case " $* " in
 esac
 EOF
 
+# 요청한 시각 뒤에 기록된 펌웨어 오류만 낸다.
 cat > "${BIN}/journalctl" <<'EOF'
 #!/bin/bash
-case " $* " in
-    *" --since "*) [ -e "$FAKE/fwerror" ] && echo "kernel: rtw_8822cu 1-1:1.2: failed to get tx report from firmware" ;;
-    *) echo "host kernel: ok" ;;
+from=
+while [ $# -gt 0 ]; do
+    [ "$1" = --since ] && from=$2
+    shift
+done
+case "$from" in
+    "") echo "host kernel: ok"; exit 0 ;;
+    @*) from=${from#@} ;;
+    -*s) from=${from%s}; from=$(( $(<"$FAKE/clock") + from )) ;;
+    *) echo "unexpected --since: $from" >&2; exit 1 ;;
 esac
+[ -e "$FAKE/fwerror" ] || exit 0
+while read -r at; do
+    [ "$at" -ge "$from" ] && echo "kernel: rtw_8822cu 1-1:1.2: failed to get tx report from firmware"
+done < "$FAKE/fwerror"
 exit 0
 EOF
 
@@ -158,6 +173,26 @@ test_firmware_hang_still_resets_quickly() {
     expect_count 0 "복구 트리거" || return 1
     run_watchdog firmware-down "0 plug" "0 fwerror" "60 end" || return 1
     expect_count 1 "펌웨어 행 확인" && expect_count 1 "복구 시작"
+}
+
+test_firmware_errors_before_the_unplug_do_not_reset_the_replugged_dongle() {
+    run_watchdog old-errors "0 plug" "0 linkup" "200 fwerror" "200 unplug" "230 plug" "400 end" || return 1
+    expect_count 1 "동글 연결 확인" && expect_count 0 "복구 트리거"
+}
+
+test_firmware_errors_after_the_replug_still_reset() {
+    run_watchdog new-errors "0 plug" "0 linkup" "200 fwerror" "200 unplug" "230 plug" "260 fwerror" "300 end" || return 1
+    expect_count 1 "복구 트리거" && expect_count 1 "펌웨어 행 확인" || return 1
+    local at
+    at=$(logged_at "복구 트리거")
+    [ "$at" -ge 260 ] && [ "$at" -lt 275 ] || { printf '  reset at %ss\n' "$at" >&2; return 1; }
+}
+
+# 네 번째 복구가 실패한 뒤 240초를 쉬는 동안 뽑았다 꽂는다. 그동안은 '동글 없음'을 볼 수 없다.
+test_replug_during_recovery_backoff_restarts_the_last_resort_count() {
+    run_watchdog backoff-replug "0 plug" "2350 unplug" "2400 plug" "4100 end" || return 1
+    [ "$(logged_at "240초 대기")" -lt 2350 ] || { printf '  the replug was not inside the backoff\n' >&2; return 1; }
+    expect_count 4 "복구 트리거" && expect_count 0 "동글 없음" && expect_count 1 "동글 연결 확인"
 }
 
 for name in $(compgen -A function test_); do

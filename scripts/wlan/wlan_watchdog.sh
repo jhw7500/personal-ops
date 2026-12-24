@@ -113,6 +113,14 @@ find_usb_path() {
     return 1
 }
 
+# 지금 꽂힌 동글을 가리키는 값(USB 경로:장치 번호). 커널은 꽂을 때마다 새 장치 번호를 주고,
+# recover() 의 재인식으로는 번호를 바꾸지 않는다.
+dongle_id() {
+    local path
+    path=$(find_usb_path) || return 1
+    echo "$path:$(cat "/sys/bus/usb/devices/$path/devnum" 2>/dev/null)"
+}
+
 link_is_up() {
     [ "$(cat "/sys/class/net/$IFACE/operstate" 2>/dev/null)" = "up" ] &&
     "$IW" dev "$IFACE" link 2>/dev/null | grep -q "^Connected"
@@ -143,17 +151,23 @@ reachable() {
     ping -I "$IFACE" -c 1 -W "$PROBE_TIMEOUT" -n -q "$t" >/dev/null 2>&1
 }
 
-# 동글이 빠졌다가 다시 보이면 한 번만 기록한다.
-note_dongle_back() {
-    [ "$dongle_absent" -eq 1 ] || return 0
+# 새로 꽂힌 동글이면 앞선 연결의 기록을 버린다. 복구 대기처럼 확인하지 않는 동안 뽑혔다 꽂혀
+# '동글 없음'을 보지 못한 경우도 장치 번호로 알아챈다.
+note_dongle() {
+    [ "$1" = "$dongle_seen" ] && return 0
+    dongle_seen=$1
     dongle_absent=0
+    dongle_since=$now
+    fails=0; backoff=0; down_since=0; ap_absent_logged=0; reconf_tries=0
     log "동글 연결 확인 — 감시 재개"
 }
 
-# 최근 FW_ERROR_WINDOW 초 안에 rtw88 펌웨어 오류가 찍혔는가?
+# 최근 FW_ERROR_WINDOW 초 안에, 지금 꽂힌 동글에서 rtw88 펌웨어 오류가 찍혔는가?
 # = 펌웨어가 굳었다는 결정적 증거. (AP 부재일 때는 이런 로그가 안 나온다)
 firmware_wedged() {
-    journalctl -k --since "-${FW_ERROR_WINDOW}s" --no-pager 2>/dev/null |
+    local since=$(( now - FW_ERROR_WINDOW ))
+    [ "$dongle_since" -gt "$since" ] && since=$dongle_since
+    journalctl -k --since "@$since" --no-pager 2>/dev/null |
         grep -qE "rtw_8822cu.*(failed to get tx report|failed to report density|failed to send h2c|firmware failed|timed out to flush)"
 }
 
@@ -248,6 +262,8 @@ ap_absent_logged=0
 reconf_tries=0
 probe_fails=0
 dongle_absent=0
+dongle_seen=$(dongle_id)    # 시작할 때 꽂혀 있던 동글은 새로 꽂힌 것으로 보지 않는다
+dongle_since=0
 last_beat=$(date +%s)
 
 while true; do
@@ -338,7 +354,7 @@ while true; do
     fi
 
     if [ "$healthy" -eq 1 ]; then
-        note_dongle_back
+        dongle=$(dongle_id) && note_dongle "$dongle"
         if [ "$down_since" -ne 0 ]; then
             log "정상 복귀 — IP: $(ip -4 -br addr show "$IFACE" | awk '{print $3}')"
         fi
@@ -351,7 +367,8 @@ while true; do
     # 동글이 없으면 리셋할 대상도 없다. 필요할 때만 꽂아 쓰므로 빠져 있는 것은 장애가 아니다.
     # 빠져 있던 시간을 끊긴 시간으로 세면 꽂자마자 최후 안전망이 새 동글을 리셋하므로
     # 카운터도 함께 비운다.
-    if ! find_usb_path >/dev/null; then
+    if ! dongle=$(dongle_id); then
+        dongle_seen=""
         if [ "$dongle_absent" -eq 0 ]; then
             dongle_absent=1
             log "동글 없음 — USB 트리에 $VIDPID 없음. 꽂힐 때까지 복구를 시도하지 않고 대기"
@@ -360,7 +377,7 @@ while true; do
         sleep "$POLL"
         continue
     fi
-    note_dongle_back
+    note_dongle "$dongle"
 
     [ "$down_since" -eq 0 ] && down_since=$now
     down_for=$(( now - down_since ))
