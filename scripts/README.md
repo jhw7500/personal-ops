@@ -18,12 +18,11 @@ SSH 이슈 알림은 일반 사용자로 상태만 조회한다. 도구별 영�
 | `host-bios-postcheck.sh` | BIOS/ME 업데이트 직후 기준선 대조 검증 | 수동, 읽기 전용 |
 | `ssh-issue-reminder.py` · `ssh-issue-reminder-profile.sh` | 다음 재부팅 이후 매 대화형 SSH 로그인에 미완료 GitHub 이슈 표시 | 사용자 `.profile`, 읽기 전용 조회 |
 | `user-resource-limit.sh` | systemd user slice 로 특정 계정의 CPU·메모리·스왑·디스크 IOPS 를 퍼센트로 제한 | 수동 (`apply`/`plan`/`status`/`remove`) |
-| `wlan/wlan_watchdog.sh` | wlan0 자동 복구 워치독 (rtw88 펌웨어 행 대응) | systemd 상주 |
+| `wlan/wlan_watchdog.sh` | wlan0 자동 복구 워치독 (rtw88 펌웨어 행 대응). 손으로 한 번 복구하려면 `sudo bash scripts/wlan/wlan_watchdog.sh --once` (무선 동글만 다시 연결) | systemd 상주 |
 | `wlan/wlan_watchdog_install.sh` | 위 워치독 설치 + 지금 죽어 있는 링크 즉시 복구 | 수동 1회 |
 | `wlan/wlan-watchdog.service` | 워치독 유닛 파일 | install 스크립트가 배포 |
 | `wlan/wlan_diag.sh` · `wlan_diag2.sh` | wlan0 진단 덤프 (`/tmp/wlan_diag*.txt`) | 수동 |
 | `wlan/wlan_fix_lps.sh` · `wlan_fix_lps_rollback.sh` | RTL8822CU 절전(LPS) 펌웨어 hang 근본 수정과 롤백 | 수동 |
-| `wlan/wlan_reset.sh` | wlan0 인터페이스 재기동 | 수동 |
 
 ## BIOS/ME 업데이트 점검
 
