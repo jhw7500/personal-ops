@@ -54,6 +54,9 @@ class RuntimeRolloutScopedSourceTests(unittest.TestCase):
             self.source / "work-dashboard", destination / "work-dashboard",
             ignore=shutil.ignore_patterns("__pycache__"),
         )
+        # The branch's own target differs per host. These tests pin wsl-pc1.
+        (destination / "chatgpt-mcp/rollout-target.json").write_text(
+            '{"version":1,"layout":"wsl-pc1"}\n')
 
     @staticmethod
     def _write_private_json(path: Path, value: dict) -> str:

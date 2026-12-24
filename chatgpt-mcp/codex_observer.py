@@ -659,6 +659,7 @@ async def _run(args):
     activity = None if args.no_activity else CodexActivityReader(args.codex_home)
     tracked = {}
     last_usage_read = None
+    last_status = None
     while True:
         endpoint = discover_managed_endpoint(args.codex_home)
         async with websockets.unix_connect(
@@ -680,11 +681,11 @@ async def _run(args):
             tracked = result["tracked"]
             if should_read_usage:
                 last_usage_read = now
-            print(
-                f"codex-observer recorded={result['recorded']} tracked={len(tracked)} "
-                f"activity={result['activity_recorded']}",
-                flush=True,
-            )
+            status = (f"codex-observer recorded={result['recorded']} tracked={len(tracked)} "
+                      f"activity={result['activity_recorded']}")
+            if status != last_status:
+                print(status, flush=True)
+                last_status = status
         if args.once:
             return
         await asyncio.sleep(args.interval)

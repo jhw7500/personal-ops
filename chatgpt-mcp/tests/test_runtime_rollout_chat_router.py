@@ -47,6 +47,9 @@ class RuntimeRolloutChatRouterTest(unittest.IsolatedAsyncioTestCase):
                     root / "repo" / n,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
                 )
+            # The branch's own target differs per host. This test pins wsl-pc1.
+            (root / "repo/chatgpt-mcp/rollout-target.json").write_text(
+                '{"version":1,"layout":"wsl-pc1"}\n')
             launcher = root / "launcher.py"
             launcher.write_text(LAUNCHER)
             params = StdioServerParameters(

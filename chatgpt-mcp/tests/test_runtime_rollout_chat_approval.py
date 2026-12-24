@@ -33,6 +33,9 @@ class RuntimeChatTest(unittest.TestCase):
                 self.root / name,
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
             )
+        # The branch's own target differs per host. These tests pin wsl-pc1.
+        (self.root / "chatgpt-mcp/rollout-target.json").write_text(
+            '{"version":1,"layout":"wsl-pc1"}\n')
         self.started = []
         self.identity = "a" * 64
         self.boot_id = "11111111-2222-3333-4444-555555555555"

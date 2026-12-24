@@ -37,6 +37,9 @@ class RuntimeRolloutWebTest(unittest.TestCase):
                         ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.pyc"))
         shutil.copytree(source / "work-dashboard", self.root / "work-dashboard",
                         ignore=shutil.ignore_patterns("__pycache__"))
+        # The branch's own target differs per host. These tests pin wsl-pc1.
+        (self.root / "chatgpt-mcp/rollout-target.json").write_text(
+            '{"version":1,"layout":"wsl-pc1"}\n')
         self.started = []
         self.runtime_identity = "a" * 64
         self.boot_id = "11111111-2222-3333-4444-555555555555"

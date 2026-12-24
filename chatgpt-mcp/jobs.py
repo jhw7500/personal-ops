@@ -296,14 +296,17 @@ class JobManager:
             record.update(state="failed", error=(exc.code if isinstance(exc, WorkspaceError) else
                           "WORKSPACE_JOB_FAILED" if spec.workspace is not None else str(exc)[:1000]))
         finally:
-            if reader is not None and not reader.done():
-                reader.cancel()
-                await asyncio.gather(reader, return_exceptions=True)
-            record["finished_at"] = now()
-            self._save(record)
-            self.processes.pop(job_id, None)
-            self.tasks.pop(job_id, None)
-            self.locks[record["project"]].release()
+            try:
+                if reader is not None and not reader.done():
+                    reader.cancel()
+                    await asyncio.gather(reader, return_exceptions=True)
+                record["finished_at"] = now()
+                self._save(record)
+            finally:
+                # A failed save (such as a full disk) must not keep the project busy.
+                self.processes.pop(job_id, None)
+                self.tasks.pop(job_id, None)
+                self.locks[record["project"]].release()
 
     def _completed_workspace(self, project, job_id, *, successful=False):
         record = self._get(project, job_id)

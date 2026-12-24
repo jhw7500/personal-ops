@@ -8,6 +8,7 @@ import socket
 import stat
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -843,6 +844,38 @@ class ProjectLoadingTest(unittest.TestCase):
                     RuntimeError, "No configured project directories are available",
                 ):
                     _load_projects(config)
+
+
+class RunLogTest(unittest.TestCase):
+    def test_a_status_line_is_printed_only_when_it_changes(self):
+        class Transport:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_error):
+                return False
+
+        polls = [(0, 0), (0, 0), (3, 1), (3, 1), (0, 0), (0, 0)]
+        observe = mock.AsyncMock(side_effect=[
+            {"recorded": recorded, "tracked": {"a": None, "b": None}, "activity_recorded": activity}
+            for recorded, activity in polls])
+        stop = [None] * (len(polls) - 1) + [asyncio.CancelledError()]
+        transport = types.SimpleNamespace(unix_connect=lambda *_a, **_k: Transport())
+        stdout = io.StringIO()
+        with mock.patch.dict(sys.modules, websockets=transport), \
+                mock.patch.multiple("codex_observer", _load_projects=mock.DEFAULT,
+                                    ProjectState=mock.DEFAULT,
+                                    discover_managed_endpoint=mock.DEFAULT, observe_once=observe), \
+                mock.patch("codex_observer.asyncio.sleep", mock.AsyncMock(side_effect=stop)), \
+                contextlib.redirect_stdout(stdout):
+            self.assertEqual(main(["--no-activity"]), 130)
+
+        self.assertEqual(observe.await_count, len(polls))
+        self.assertEqual(stdout.getvalue().splitlines(), [
+            "codex-observer recorded=0 tracked=2 activity=0",
+            "codex-observer recorded=3 tracked=2 activity=1",
+            "codex-observer recorded=0 tracked=2 activity=0",
+        ])
 
 
 class MainDiagnosticTest(unittest.TestCase):

@@ -50,6 +50,9 @@ if __name__ == "__main__":
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
             )
             shutil.copytree(REPOSITORY / "work-dashboard", self.repo / "work-dashboard")
+            # The branch's own target differs per host. These tests pin wsl-pc1.
+            (self.repo / "chatgpt-mcp/rollout-target.json").write_text(
+                '{"version":1,"layout":"wsl-pc1"}\n')
             self.launched = []
 
             def observe(unit):
