@@ -170,7 +170,14 @@ RTL8822CU(`rtw88_8822cu`) 가 접속 15~25분 뒤 펌웨어 응답 불능이 되
 sudo ./wlan/wlan_watchdog_install.sh          # 설치 + 즉시 복구
 journalctl -u wlan-watchdog -f                # 로그
 sudo systemctl disable --now wlan-watchdog    # 중지
+sudo systemctl restart wlan-watchdog          # 스크립트를 고친 뒤 반영
 ```
+
+동글은 필요할 때만 꽂아 써도 된다. 빠져 있으면 한 번만 기록하고, 꽂힐 때까지 복구를 시도하지 않고
+기다린다. 1시간마다 남기는 생존 기록은 그대로 남는다. 최후 안전망(30분)은 꽂힌 시점부터 센다.
+
+테스트는 `bash tests/test-wlan-watchdog.sh` 로 돌린다. `bwrap` 안에서 가짜 USB 상태로 실행하므로
+root 권한과 동글이 필요 없다.
 
 ### 유닛 파일의 경로는 설치 시점에 정해진다
 

@@ -21,6 +21,7 @@
 #      링크 끊김 + 커널 오류 없음         ==> 리셋하지 않고 대기 (AP 복귀를 기다림)
 #      association 정상 + IP만 없음       ==> networkd가 링크를 'failed'로 고정한 상태.
 #                                            USB 리셋 없이 reconfigure만으로 복구 시도
+#      동글이 꽂혀 있지 않음              ==> 한 번만 기록하고 꽂힐 때까지 대기
 #
 # 기존 wlan_reset.sh 와의 차이:
 #   wlan_reset.sh 는 usb1 '버스 전체'를 deauthorize 한다 -> 같은 버스의
@@ -142,6 +143,13 @@ reachable() {
     ping -I "$IFACE" -c 1 -W "$PROBE_TIMEOUT" -n -q "$t" >/dev/null 2>&1
 }
 
+# 동글이 빠졌다가 다시 보이면 한 번만 기록한다.
+note_dongle_back() {
+    [ "$dongle_absent" -eq 1 ] || return 0
+    dongle_absent=0
+    log "동글 연결 확인 — 감시 재개"
+}
+
 # 최근 FW_ERROR_WINDOW 초 안에 rtw88 펌웨어 오류가 찍혔는가?
 # = 펌웨어가 굳었다는 결정적 증거. (AP 부재일 때는 이런 로그가 안 나온다)
 firmware_wedged() {
@@ -239,6 +247,7 @@ down_since=0
 ap_absent_logged=0
 reconf_tries=0
 probe_fails=0
+dongle_absent=0
 last_beat=$(date +%s)
 
 while true; do
@@ -329,6 +338,7 @@ while true; do
     fi
 
     if [ "$healthy" -eq 1 ]; then
+        note_dongle_back
         if [ "$down_since" -ne 0 ]; then
             log "정상 복귀 — IP: $(ip -4 -br addr show "$IFACE" | awk '{print $3}')"
         fi
@@ -338,6 +348,20 @@ while true; do
     fi
 
     # --- 여기부터: 링크가 정상이 아님 ---
+    # 동글이 없으면 리셋할 대상도 없다. 필요할 때만 꽂아 쓰므로 빠져 있는 것은 장애가 아니다.
+    # 빠져 있던 시간을 끊긴 시간으로 세면 꽂자마자 최후 안전망이 새 동글을 리셋하므로
+    # 카운터도 함께 비운다.
+    if ! find_usb_path >/dev/null; then
+        if [ "$dongle_absent" -eq 0 ]; then
+            dongle_absent=1
+            log "동글 없음 — USB 트리에 $VIDPID 없음. 꽂힐 때까지 복구를 시도하지 않고 대기"
+        fi
+        fails=0; backoff=0; down_since=0; ap_absent_logged=0; reconf_tries=0
+        sleep "$POLL"
+        continue
+    fi
+    note_dongle_back
+
     [ "$down_since" -eq 0 ] && down_since=$now
     down_for=$(( now - down_since ))
     fails=$(( fails + 1 ))
