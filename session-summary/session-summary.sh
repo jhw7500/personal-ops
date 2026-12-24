@@ -41,6 +41,12 @@ RUN_STARTED_EPOCH=$(date +%s)
 DATE=$(date +%Y-%m-%d)
 YESTERDAY=$(date -d "yesterday" +%Y-%m-%d)
 
+# 주간 아카이브 사본을 둘 다른 디스크. 상위 폴더가 없으면(디스크 미연결) 만들지 않는다.
+ARCHIVE_COPY_DIR="${SESSION_SUMMARY_ARCHIVE_COPY_DIR:-/opt/sda/backup/session-summary}"
+
+# 미완료 항목은 처음 적은 날부터 7일 동안만 싣는다. closed-items.txt에 ID를 적으면 바로 뺀다.
+OPEN_ITEM_ARGS=(--prepared-on "$DATE" --max-age-days 7 --closed-items "${STATE_DIR}/closed-items.txt")
+
 # opencode 세션 포함 여부 (1=포함, 0=제외)
 # DB 파일을 직접 read-only로 읽으므로 opencode 바이너리/토큰 의존 없음
 INCLUDE_OPENCODE="${INCLUDE_OPENCODE:-1}"
@@ -162,6 +168,16 @@ classify_claude_failure() {
     fi
 }
 
+# 아카이브는 git에 없으므로, 아직 없는 파일까지 모두 다른 디스크에 복사한다.
+copy_archives() {
+    if { [[ -d "$ARCHIVE_COPY_DIR" ]] || mkdir -m 700 "$ARCHIVE_COPY_DIR" 2>> "$LOGFILE"; } \
+        && cp -pu -- "$ARCHIVE_DIR"/summary-*.md "$ARCHIVE_COPY_DIR/" 2>> "$LOGFILE"; then
+        echo "[$DATE] 아카이브 사본 저장: ${ARCHIVE_COPY_DIR}" >> "$LOGFILE"
+    else
+        echo "[$DATE] 아카이브 사본 실패: ${ARCHIVE_COPY_DIR}" >> "$LOGFILE"
+    fi
+}
+
 exec 8>"$LOCK_FILE"
 
 # --- 로테이트 모드 ---
@@ -179,6 +195,7 @@ if [[ "${1:-}" == "rotate" ]]; then
             if ! "$RESOLUTION_TRACKER" carryover \
                 --summary "$SUMMARY_FILE" \
                 --state "$UNRESOLVED_STATE_FILE" \
+                "${OPEN_ITEM_ARGS[@]}" \
                 --output "$CARRYOVER_FILE" >> "$LOGFILE" 2>&1; then
                 rm -f -- "$CARRYOVER_FILE"
                 echo "[$DATE] 로테이트 실패: resolution carryover 생성 실패" >> "$LOGFILE"
@@ -205,6 +222,7 @@ if [[ "${1:-}" == "rotate" ]]; then
             fi
         fi
         echo "[$DATE] 아카이브 완료: ${ARCHIVE_NAME}" >> "$LOGFILE"
+        copy_archives
     else
         echo "[$DATE] 로테이트 대상 없음 (파일 비어있거나 없음)" >> "$LOGFILE"
     fi
@@ -386,11 +404,15 @@ NOISE = re.compile(r'^<(local-command-caveat|command-(?:name|message|args)|syste
 TAG_OPEN = re.compile(r'^<[a-zA-Z][a-zA-Z0-9_-]*[^>]*>\s*')
 
 sessions = {}  # (label, session_id) -> {ts, local, cwd, first_msg}
+last_replies = {}  # (label, session_id) -> (ts, 마지막 답변의 끝 300자)
 mtime_floor = start_utc.timestamp() - 86400  # 하루 여유
 
 for label, projects_dir in SOURCES:
     prefix = f"[{label}] " if label else ""
     for jsonl_path in glob.glob(os.path.join(projects_dir, '*', '*.jsonl')):
+        # claude-mem이 기록용으로 돌리는 내부 세션은 사용자의 작업이 아니다.
+        if 'claude-mem-observer-sessions' in jsonl_path:
+            continue
         try:
             if os.path.getmtime(jsonl_path) < mtime_floor:
                 continue
@@ -406,7 +428,7 @@ for label, projects_dir in SOURCES:
                     d = json.loads(line)
                 except Exception:
                     continue
-                if d.get('type') != 'user' or d.get('isMeta'):
+                if d.get('type') not in ('user', 'assistant') or d.get('isMeta'):
                     continue
                 ts = d.get('timestamp')
                 if not ts:
@@ -421,11 +443,22 @@ for label, projects_dir in SOURCES:
                 if not sid:
                     continue
                 key = (label, sid)
+                msg = d.get('message') or {}
+                content = msg.get('content') if isinstance(msg, dict) else None
+                if d['type'] == 'assistant':
+                    # 서브에이전트 답변과 도구가 만든 오류 문구(<synthetic>)는 뺀다.
+                    if (d.get('isSidechain') or not isinstance(content, list)
+                            or msg.get('model') == '<synthetic>'):
+                        continue
+                    reply = ' '.join(item.get('text') or '' for item in content
+                                     if isinstance(item, dict) and item.get('type') == 'text')
+                    reply = re.sub(r'\s+', ' ', reply).strip()
+                    if reply and (key not in last_replies or last_replies[key][0] <= t):
+                        last_replies[key] = (t, reply[-300:])
+                    continue
                 # 같은 (호스트,세션)의 더 늦은 메시지면 skip (가장 이른 user 메시지 = 시드)
                 if key in sessions and sessions[key]['ts'] <= t:
                     continue
-                msg = d.get('message') or {}
-                content = msg.get('content') if isinstance(msg, dict) else None
                 text = ''
                 if isinstance(content, str):
                     text = content
@@ -453,18 +486,23 @@ for label, projects_dir in SOURCES:
 
 # 중복 시드 메시지 dedup (자동화 봇이 동일 프롬프트로 반복 실행되는 경우 압축)
 # 키: (labeled_cwd, first_msg 앞 120자) — 라벨이 다르면 별개 그룹 (호스트 구분 유지)
+# 마지막 답변은 그룹에서 가장 늦은 것을 쓴다. 남은 일은 최신 세션에만 맞게 적혀 있다.
 groups = {}
+group_replies = {}
 for key, s in sessions.items():
     gkey = (s['cwd'], s['first_msg'][:120])
+    if key in last_replies:
+        group_replies[gkey] = max(last_replies[key], group_replies.get(gkey, last_replies[key]))
     g = groups.get(gkey)
     if g is None or s['ts'] < g['ts']:
         groups[gkey] = {**s, 'sid': key[1], 'count': (g['count'] if g else 0) + 1}
     else:
         g['count'] += 1
 
-print("upd\tdirectory\tcount\tsession_id\tfirst_msg")
-for g in sorted(groups.values(), key=lambda v: v['ts'], reverse=True):
-    row = [g['local'], g['cwd'], f"x{g['count']}", g['sid'][:8], g['first_msg']]
+print("upd\tdirectory\tcount\tsession_id\tfirst_msg\tlast_reply")
+for gkey, g in sorted(groups.items(), key=lambda v: v[1]['ts'], reverse=True):
+    last_reply = group_replies.get(gkey, (None, '(없음)'))[1]
+    row = [g['local'], g['cwd'], f"x{g['count']}", g['sid'][:8], g['first_msg'], last_reply]
     print('\t'.join(c.replace('\t', ' ').replace('\n', ' ') for c in row))
 PYEOF
 )
@@ -568,7 +606,7 @@ if [[ "$RESOLUTION_TRACKING" == "1" ]]; then
     if ! "$RESOLUTION_TRACKER" prepare \
         --summary "$SUMMARY_FILE" \
         "${PRIOR_SUMMARY_ARGS[@]}" \
-        --prepared-on "$DATE" \
+        "${OPEN_ITEM_ARGS[@]}" \
         --state "$UNRESOLVED_STATE_FILE" \
         --manifest "$MANIFEST_FILE" \
         --context "$RESOLUTION_CONTEXT_FILE" \
@@ -588,7 +626,7 @@ PROMPT=$(cat <<PROMPT_END
 네 종류의 사실 컨텍스트가 사전 추출되어 아래에 제공됩니다. 추가 도구 호출 없이 이 컨텍스트만으로 종합 요약하세요.
 
 ### A. Claude Code 세션 (이미 추출됨)
-컬럼: 시작시각 / 작업디렉토리 / count(동일시드프롬프트반복횟수) / 세션ID(8자) / 첫_user_메시지(300자)
+컬럼: 시작시각 / 작업디렉토리 / count(동일시드프롬프트반복횟수) / 세션ID(8자) / 첫_user_메시지(300자) / 마지막_답변의_끝(300자)
 count가 \`x2\` 이상이면 같은 프롬프트로 반복 실행된 자동화 세션. 작업 단위로는 1건으로 보세요.
 디렉토리에 \`[hostname] \` 접두어가 있으면 다른 PC에서 한 작업입니다. 같은 프로젝트(리포)면 통합하되 호스트 차이는 짧게 명시하세요 (예: "(hwjo-1에서도 작업)").
 \`\`\`
@@ -625,6 +663,8 @@ ${RESOLUTION_CONTEXT:-(이전 미완료 항목 없음 또는 추적 비활성)}
 - 해결 표시는 해당 ITEM에 나열된 CANDIDATE SHA만 사용하세요. 커밋 제목만으로 해결 처리 금지이며 diff 근거가 실제 항목을 해결한다고 판단될 때만 \`[x]\`로 바꾸세요.
 - 기존 ITEM의 원문·프로젝트·우선순위·숫자·단위·코드 심볼은 절대 변경하지 마세요. 숫자 집계·환산·반올림과 조수사(개/건/회) 변경도 금지합니다.
 - 검증 불가, 후보 없음, 판단 불충분이면 원본 \`[ ]\` 줄과 unresolved-id를 그대로 출력하세요.
+- D에 없는 새 미완료 항목을 기존 ITEM 뒤에 추가하세요. A의 마지막 답변이 남은 일·확인할 일·사용자 결정 대기를 말한 경우만 대상이고, 근거가 없으면 만들지 마세요.
+- 새 항목은 중요한 순서로 최대 5건이고 우선순위 글자로 줄을 끝내세요. 설명이나 unresolved-id 주석을 붙이지 마세요. D의 ITEM과 같은 일은 표현이 달라도 새로 쓰지 마세요.
 - 중요: 구분선(---)부터 바로 시작. 다른 설명/인사/상태 보고 없이 형식만 출력.
 - 미완료 항목 구간에는 항목 줄과 unresolved-id 주석만 쓰세요. 해결 여부를 판단한 이유는 쓰지 마세요.
 

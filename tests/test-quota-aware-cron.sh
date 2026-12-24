@@ -308,6 +308,7 @@ run_session_rotate() {
         env \
         SESSION_SUMMARY_MODULE_DIR="${runtime_case}/module" \
         SESSION_SUMMARY_LOCK_FILE="${runtime_case}/tmp/session-summary.lock" \
+        SESSION_SUMMARY_ARCHIVE_COPY_DIR="${runtime_case}/${TEST_ARCHIVE_COPY:-copy/session-summary}" \
         SESSION_SUMMARY_RESOLUTION_TRACKING="${TEST_RESOLUTION_TRACKING:-1}"
 }
 
@@ -742,20 +743,21 @@ test_summary_rotate_waits_for_running_summary() {
 }
 
 test_summary_recovers_open_item_from_latest_archive_after_rotate() {
-    local case_dir marker summary state
+    local case_dir marker summary state opened
+    opened=$(date -d '2 days ago' +%Y-%m-%d)
     case_dir=$(new_case)
     marker='unresolved-555555555555'
     summary="${case_dir}/module/logs/session-summary.md"
     state="${case_dir}/module/state/unresolved-items.json"
     printf '%s\n' \
         '# Claude 세션 요약' '' \
-        '## 2026-05-09 (2026-05-08 ~ 2026-05-09)' '' \
+        "## ${opened}" '' \
         '### 미완료 항목' \
         '- [ ] 주간 이월 확인 — unknown — 중' \
         "<!-- unresolved-id:${marker} -->" \
         > "$summary"
     printf '%s\n' \
-        "{\"schema\":1,\"items\":[{\"id\":\"${marker}\",\"text\":\"주간 이월 확인\",\"project\":\"unknown\",\"priority\":\"중\",\"opened_on\":\"2026-05-09\",\"identity_repo_key\":\"unmapped:1\",\"repo_path\":null,\"baseline_head\":null,\"status\":\"open\",\"resolution\":null,\"verification\":\"repo-unmapped\"}]}" \
+        "{\"schema\":1,\"items\":[{\"id\":\"${marker}\",\"text\":\"주간 이월 확인\",\"project\":\"unknown\",\"priority\":\"중\",\"opened_on\":\"${opened}\",\"identity_repo_key\":\"unmapped:1\",\"repo_path\":null,\"baseline_head\":null,\"status\":\"open\",\"resolution\":null,\"verification\":\"repo-unmapped\"}]}" \
         > "$state"
 
     run_session_rotate "$case_dir" >/dev/null 2>&1 || return 1
@@ -804,7 +806,8 @@ test_summary_rejects_invalid_tracking_config_before_rotate() {
 }
 
 test_summary_selects_prior_archive_by_period_not_mtime() {
-    local case_dir marker summary state old_archive latest_archive
+    local case_dir marker summary state old_archive latest_archive opened
+    opened=$(date -d '2 days ago' +%Y-%m-%d)
     case_dir=$(new_case)
     marker='unresolved-666666666666'
     summary="${case_dir}/module/logs/session-summary.md"
@@ -819,7 +822,7 @@ test_summary_selects_prior_archive_by_period_not_mtime() {
         > "$old_archive"
     printf '%s\n' \
         '# Claude 세션 요약' '' \
-        '## 2026-08-25 (2026-08-24 ~ 2026-08-25)' '' \
+        "## ${opened}" '' \
         '### 미완료 항목' \
         '- [ ] archive period 확인 — unknown — 중' \
         "<!-- unresolved-id:${marker} -->" \
@@ -827,13 +830,117 @@ test_summary_selects_prior_archive_by_period_not_mtime() {
     touch -d '2030-01-01 00:00:00' "$old_archive"
     touch -d '2020-01-01 00:00:00' "$latest_archive"
     printf '%s\n' \
-        "{\"schema\":1,\"items\":[{\"id\":\"${marker}\",\"text\":\"archive period 확인\",\"project\":\"unknown\",\"priority\":\"중\",\"opened_on\":\"2026-08-25\",\"identity_repo_key\":\"unmapped:1\",\"repo_path\":null,\"baseline_head\":null,\"status\":\"open\",\"resolution\":null,\"verification\":\"repo-unmapped\"}]}" \
+        "{\"schema\":1,\"items\":[{\"id\":\"${marker}\",\"text\":\"archive period 확인\",\"project\":\"unknown\",\"priority\":\"중\",\"opened_on\":\"${opened}\",\"identity_repo_key\":\"unmapped:1\",\"repo_path\":null,\"baseline_head\":null,\"status\":\"open\",\"resolution\":null,\"verification\":\"repo-unmapped\"}]}" \
         > "$state"
 
     run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
 
     assert_contains "$summary" '- [ ] archive period 확인 — unknown — 중 [검증 필요]' || return 1
     assert_contains "$summary" "<!-- unresolved-id:${marker} -->"
+}
+
+test_summary_input_has_last_replies_and_no_internal_sessions() {
+    local case_dir projects day calls
+    case_dir=$(new_case)
+    projects="${case_dir}/cc-projects"
+    day=$(date -d yesterday +%Y-%m-%d)
+    mkdir -p "${projects}/work" "${projects}/-home-user--claude-mem-observer-sessions--1"
+    python3 - "$projects" "$day" "$(date +%Y-%m-%d)" <<'PY' || return 1
+import json, sys
+from pathlib import Path
+root, day, today = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+
+def write(name, session, *records):
+    lines = []
+    for kind, when, text, extra in records:
+        message = {"content": [{"type": "text", "text": text}], **extra.pop("message", {})}
+        lines.append({"type": kind, "timestamp": when, "sessionId": session,
+                      "cwd": "/work/demo", "message": message, **extra})
+    (root / name).write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+# The same first message twice: the later session holds the current state.
+write("work/early.jsonl", "early-session",
+      ("user", f"{day}T09:00:00+09:00", "로그 수정 진행", {}),
+      ("assistant", f"{day}T09:10:00+09:00", "EARLY-REPLY", {}))
+write("work/later.jsonl", "later-session",
+      ("user", f"{day}T15:00:00+09:00", "로그 수정 진행", {}),
+      ("assistant", f"{day}T15:05:00+09:00", "MIDDLE-REPLY", {}),
+      ("assistant", f"{day}T15:10:00+09:00", "HEAD-CUT" + "가" * 400 + "\n\n배포 여부를 정해 주세요 LAST-REPLY", {}),
+      ("assistant", f"{day}T15:11:00+09:00", "SUBAGENT-REPLY", {"isSidechain": True}),
+      ("assistant", f"{day}T15:12:00+09:00", "SYNTHETIC-REPLY", {"message": {"model": "<synthetic>"}}),
+      ("assistant", f"{today}T00:10:00+09:00", "NEXT-DAY-REPLY", {}))
+write("-home-user--claude-mem-observer-sessions--1/observer.jsonl", "observer-session",
+      ("user", f"{day}T10:00:00+09:00", "OBSERVER-PROMPT", {}))
+PY
+
+    TEST_INCLUDE_CC=1 run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+
+    calls="${case_dir}/calls"
+    assert_equals 1 "$(call_count "$calls")" "last reply calls" || return 1
+    assert_equals 1 "$(grep -c '로그 수정 진행.*배포 여부를 정해 주세요 LAST-REPLY$' "$calls")" \
+        "one row with the last reply of the latest session" || return 1
+    for unwanted in EARLY-REPLY MIDDLE-REPLY HEAD-CUT SUBAGENT-REPLY SYNTHETIC-REPLY \
+        NEXT-DAY-REPLY OBSERVER-PROMPT; do
+        assert_not_contains "$calls" "$unwanted" || return 1
+    done
+    assert_contains "$calls" 'D에 없는 새 미완료 항목' || return 1
+    assert_contains "$calls" '최대 5건'
+}
+
+test_summary_and_rotate_drop_old_and_closed_items() {
+    local case_dir summary old recent
+    old=$(date -d '7 days ago' +%Y-%m-%d)
+    recent=$(date -d '6 days ago' +%Y-%m-%d)
+    for mode in summary rotate; do
+        case_dir=$(new_case)
+        summary="${case_dir}/module/logs/session-summary.md"
+        printf '%s\n' \
+            '# Claude 세션 요약' '' "## ${old}" '' '### 미완료 항목' \
+            '- [ ] 오래된 일 — unknown — 중' '<!-- unresolved-id:unresolved-0000000000aa -->' '' \
+            "## ${recent}" '' '### 미완료 항목' \
+            '- [ ] 최근 일 — unknown — 중' '<!-- unresolved-id:unresolved-0000000000bb -->' \
+            '- [ ] 손으로 닫은 일 — unknown — 중' '<!-- unresolved-id:unresolved-0000000000cc -->' \
+            > "$summary"
+        printf '%s\n' 'unresolved-0000000000cc' > "${case_dir}/module/state/closed-items.txt"
+        if [[ "$mode" == summary ]]; then
+            run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+            sed -i "1,/^## $(date +%Y-%m-%d)/d" "$summary"
+        else
+            run_session_rotate "$case_dir" >/dev/null 2>&1 || return 1
+        fi
+        assert_contains "$summary" 'unresolved-0000000000bb' || return 1
+        assert_not_contains "$summary" 'unresolved-0000000000aa' || return 1
+        assert_not_contains "$summary" 'unresolved-0000000000cc' || return 1
+    done
+}
+
+test_rotate_copies_every_archive() {
+    local case_dir copy
+    case_dir=$(new_case)
+    copy="${case_dir}/copy/session-summary"
+    mkdir "${case_dir}/copy"
+    printf '%s\n' 'older week' > "${case_dir}/module/archive/summary-2026-08-13_2026-08-19.md"
+    printf '%s\n' '# Claude 세션 요약' 'this week' > "${case_dir}/module/logs/session-summary.md"
+
+    run_session_rotate "$case_dir" >/dev/null 2>&1 || return 1
+
+    diff -r "${case_dir}/module/archive" "$copy" || return 1
+    assert_equals 2 "$(find "$copy" -type f | wc -l)" "copied archives" || return 1
+    assert_equals 700 "$(stat -c %a "$copy")" "copy directory mode" || return 1
+    assert_contains "${case_dir}/module/logs/summary.log" '아카이브 사본 저장'
+}
+
+test_rotate_succeeds_without_the_copy_disk() {
+    local case_dir
+    case_dir=$(new_case)
+    printf '%s\n' '# Claude 세션 요약' 'this week' > "${case_dir}/module/logs/session-summary.md"
+
+    TEST_ARCHIVE_COPY=missing-disk/session-summary \
+        run_session_rotate "$case_dir" >/dev/null 2>&1 || return 1
+
+    assert_equals 1 "$(find "${case_dir}/module/archive" -name 'summary-*.md' | wc -l)" "archive" || return 1
+    [[ ! -e "${case_dir}/missing-disk" ]] || return 1
+    assert_contains "${case_dir}/module/logs/summary.log" '아카이브 사본 실패'
 }
 
 test_summary_rejects_oversized_prompt_without_model_call() {
@@ -990,7 +1097,8 @@ test_summary_caps_logged_stdout() {
 test_summary_marks_failure_when_rejected_output_cannot_be_kept() {
     local case_dir
     case_dir=$(new_case)
-    printf '%s\n' '---' '' "## $(date +%Y-%m-%d)" '' '### 미완료 항목' '- [ ] 필드가 부족한 항목' \
+    printf '%s\n' '---' '' "## $(date +%Y-%m-%d)" '' '### 미완료 항목' \
+        '- [x] 필드가 부족한 완료 — unknown [resolved by deadbee]' \
         > "${case_dir}/stub-output"
     printf '%s\n' '#!/bin/bash' 'exit 1' > "${case_dir}/install"
     chmod +x "${case_dir}/install"
@@ -1227,6 +1335,10 @@ run_test test_summary_rotate_waits_for_running_summary
 run_test test_summary_recovers_open_item_from_latest_archive_after_rotate
 run_test test_summary_rejects_invalid_tracking_config_before_rotate
 run_test test_summary_selects_prior_archive_by_period_not_mtime
+run_test test_summary_input_has_last_replies_and_no_internal_sessions
+run_test test_summary_and_rotate_drop_old_and_closed_items
+run_test test_rotate_copies_every_archive
+run_test test_rotate_succeeds_without_the_copy_disk
 run_test test_summary_rejects_oversized_prompt_without_model_call
 run_test test_summary_rejects_invalid_numeric_config_before_model_call
 run_test test_summary_publishes_supported_resolution_and_state_once
