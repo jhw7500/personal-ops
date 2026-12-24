@@ -930,6 +930,21 @@ test_rotate_copies_every_archive() {
     assert_contains "${case_dir}/module/logs/summary.log" '아카이브 사본 저장'
 }
 
+test_rotate_repairs_a_cut_off_copy() {
+    local case_dir name=summary-2026-08-13_2026-08-19.md
+    case_dir=$(new_case)
+    mkdir -p "${case_dir}/copy/session-summary"
+    printf '%s\n' 'older week in full' > "${case_dir}/module/archive/${name}"
+    touch -d '7 days ago' "${case_dir}/module/archive/${name}"
+    # 복사가 도중에 끊기면 사본은 잘리고 수정 시각은 원본보다 늦다.
+    printf '%s' 'older' > "${case_dir}/copy/session-summary/${name}"
+    printf '%s\n' '# Claude 세션 요약' 'this week' > "${case_dir}/module/logs/session-summary.md"
+
+    run_session_rotate "$case_dir" >/dev/null 2>&1 || return 1
+
+    diff -r "${case_dir}/module/archive" "${case_dir}/copy/session-summary"
+}
+
 test_rotate_succeeds_without_the_copy_disk() {
     local case_dir
     case_dir=$(new_case)
@@ -1409,6 +1424,7 @@ run_test test_summary_shortens_sessions_before_the_input_limit
 run_test test_summary_keeps_sessions_after_a_broken_character
 run_test test_summary_and_rotate_drop_old_and_closed_items
 run_test test_rotate_copies_every_archive
+run_test test_rotate_repairs_a_cut_off_copy
 run_test test_rotate_succeeds_without_the_copy_disk
 run_test test_summary_rejects_oversized_prompt_without_model_call
 run_test test_summary_rejects_invalid_numeric_config_before_model_call

@@ -169,9 +169,10 @@ classify_claude_failure() {
 }
 
 # 아카이브는 git에 없으므로, 아직 없는 파일까지 모두 다른 디스크에 복사한다.
+# rsync는 다 받은 뒤에만 파일을 바꾸므로, 도중에 끊겨도 잘린 사본이 남지 않는다.
 copy_archives() {
     if { [[ -d "$ARCHIVE_COPY_DIR" ]] || mkdir -m 700 "$ARCHIVE_COPY_DIR" 2>> "$LOGFILE"; } \
-        && cp -pu -- "$ARCHIVE_DIR"/summary-*.md "$ARCHIVE_COPY_DIR/" 2>> "$LOGFILE"; then
+        && rsync -a -- "$ARCHIVE_DIR"/summary-*.md "$ARCHIVE_COPY_DIR/" 2>> "$LOGFILE"; then
         echo "[$DATE] 아카이브 사본 저장: ${ARCHIVE_COPY_DIR}" >> "$LOGFILE"
     else
         echo "[$DATE] 아카이브 사본 실패: ${ARCHIVE_COPY_DIR}" >> "$LOGFILE"
