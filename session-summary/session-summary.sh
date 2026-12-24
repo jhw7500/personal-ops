@@ -5,11 +5,13 @@
 # crontab:
 #   0 9 * * *    /home/jhw/ai/opencode/projects/personal-ops/session-summary/session-summary.sh
 #   10 9 * * 3   /home/jhw/ai/opencode/projects/personal-ops/session-summary/session-summary.sh rotate
+#   10 15 * * *  /home/jhw/ai/opencode/projects/personal-ops/session-summary/session-summary.sh retry
 #
 # 동작:
 #   - 기본: 어제 1일치 세션을 episodic-memory + opencode SQLite에서 검색 → 요약을 logs/session-summary.md에 누적
 #   - 빈 결과: 헤더만 기록 (작업 없음 표시)
 #   - rotate: logs/session-summary.md를 archive/로 이동 후 새 파일 시작
+#   - retry: 오늘 요약이 이미 저장됐으면 바로 끝내고, 아니면 기본 동작을 한 번 더 실행
 #   - REMOTE_HOSTS가 있으면 SSH로 원격 ~/.claude/projects/ + opencode.db를 rsync해 합쳐 요약
 
 set -euo pipefail
@@ -30,10 +32,11 @@ MAX_INPUT_BYTES="${SESSION_SUMMARY_MAX_INPUT_BYTES:-65536}"
 TIMEOUT_SECONDS="${SESSION_SUMMARY_TIMEOUT_SECONDS:-180}"
 TIMEOUT_KILL_AFTER_SECONDS="${SESSION_SUMMARY_TIMEOUT_KILL_AFTER_SECONDS:-5}"
 QUOTA_BACKOFF_SECONDS="${SESSION_SUMMARY_QUOTA_BACKOFF_SECONDS:-21600}"
-AUTH_BACKOFF_SECONDS="${SESSION_SUMMARY_AUTH_BACKOFF_SECONDS:-86400}"
+AUTH_BACKOFF_SECONDS="${SESSION_SUMMARY_AUTH_BACKOFF_SECONDS:-21600}"
 RESOLUTION_TRACKING="${SESSION_SUMMARY_RESOLUTION_TRACKING:-1}"
 RESOLUTION_TRACKER="${SESSION_SUMMARY_RESOLUTION_TRACKER:-${SCRIPT_DIR}/resolution-tracker.py}"
 UNRESOLVED_STATE_FILE="${STATE_DIR}/unresolved-items.json"
+REJECTED_FILE="${STATE_DIR}/rejected-generated.md"
 RUN_STARTED_EPOCH=$(date +%s)
 DATE=$(date +%Y-%m-%d)
 YESTERDAY=$(date -d "yesterday" +%Y-%m-%d)
@@ -54,8 +57,8 @@ INCLUDE_COMMITS="${INCLUDE_COMMITS:-1}"
 
 # 원격 호스트 (Tailscale MagicDNS 등) — 공백 구분
 # 각 호스트의 ~/.claude/projects/ 와 opencode.db를 rsync로 가져와 합쳐 요약
-# 비어있으면 로컬만 사용 (기존 동작과 동일)
-REMOTE_HOSTS="${REMOTE_HOSTS-hwjo-1}"
+# 비어있으면(기본값) 이 서버의 세션만 요약하고, 요약에 그렇게 표시한다
+REMOTE_HOSTS="${REMOTE_HOSTS-}"
 REMOTE_USER="${REMOTE_USER:-jhw}"
 STAGING_DIR="${MODULE_DIR}/staging"
 
@@ -90,6 +93,11 @@ EOF
 
 append_failure_summary() {
     local failure_class=$1
+    # 재시도까지 실패해도 같은 날의 실패 표시는 한 번만 남긴다.
+    if [[ -f "$SUMMARY_FILE" ]] \
+        && grep -Fxq "## ${DATE} (${SEARCH_FROM} ~ ${DATE})" "$SUMMARY_FILE"; then
+        return 0
+    fi
     ensure_header
     cat >> "$SUMMARY_FILE" <<EOF
 
@@ -99,6 +107,33 @@ append_failure_summary() {
 
 _(요약 실패: ${failure_class}, see logs/summary.log)_
 EOF
+}
+
+# 생성된 요약을 주간 파일에 붙인다. 원격 자료가 없으면 날짜 제목 아래에 범위를 적는다.
+append_generated_summary() {
+    local generated_file=$1
+    ensure_header
+    echo "" >> "$SUMMARY_FILE"
+    if [[ -n "$ACTIVE_REMOTES" ]]; then
+        cat "$generated_file" >> "$SUMMARY_FILE"
+    else
+        awk -v heading="## ${DATE}" '
+            { print }
+            !marked && index($0 " ", heading " ") == 1 {
+                print ""
+                print "> 이 서버 작업만 포함"
+                marked = 1
+            }
+        ' "$generated_file" >> "$SUMMARY_FILE"
+    fi
+}
+
+# 오늘 요약이 이미 주간 파일에 붙었는지 로그로 판단한다. 로테이트가 주간 파일을 옮겨도
+# 맞고, 붙인 뒤 상태 교체만 실패한 날도 다시 요약하지 않는다.
+published_today() {
+    [[ -f "$LOGFILE" ]] && grep -Eq \
+        "^\\[${DATE}\\] (요약 추가 완료|검색된 세션 없음 — 헤더만 기록|resolution state replace failed after summary append)" \
+        "$LOGFILE"
 }
 
 write_backoff() {
@@ -186,6 +221,11 @@ echo "[$DATE] ===== 세션 요약 시작: $(date) =====" >> "$LOGFILE"
 
 if ! flock -n 8; then
     echo "[$DATE] skipped: already running" >> "$LOGFILE"
+    exit 0
+fi
+
+if [[ "${1:-}" == "retry" ]] && published_today; then
+    echo "[$DATE] 재시도 생략: 오늘 요약이 이미 있음" >> "$LOGFILE"
     exit 0
 fi
 
@@ -586,6 +626,7 @@ ${RESOLUTION_CONTEXT:-(이전 미완료 항목 없음 또는 추적 비활성)}
 - 기존 ITEM의 원문·프로젝트·우선순위·숫자·단위·코드 심볼은 절대 변경하지 마세요. 숫자 집계·환산·반올림과 조수사(개/건/회) 변경도 금지합니다.
 - 검증 불가, 후보 없음, 판단 불충분이면 원본 \`[ ]\` 줄과 unresolved-id를 그대로 출력하세요.
 - 중요: 구분선(---)부터 바로 시작. 다른 설명/인사/상태 보고 없이 형식만 출력.
+- 미완료 항목 구간에는 항목 줄과 unresolved-id 주석만 쓰세요. 해결 여부를 판단한 이유는 쓰지 마세요.
 
 ## 출력 형식
 
@@ -638,10 +679,17 @@ set +e
     > "$TMPFILE" 2> "$ERRFILE"
 CLAUDE_EXIT=$?
 set -e
-cat "$ERRFILE" >> "$LOGFILE"
+# 마지막 줄에 개행이 없으면 붙인다. 다음 로그가 줄 처음에서 시작해야 재시도가 읽는다.
+sed '$a\' "$ERRFILE" >> "$LOGFILE"
 
 # claude 자체가 실패한 경우: 빈 출력과 구분해서 명시적으로 기록
 if [[ $CLAUDE_EXIT -ne 0 ]]; then
+    # claude는 오류 문구를 stdout으로 내보낸다. 모델 본문이 섞일 수 있어 기록만 하고
+    # 분류에는 쓰지 않는다.
+    if [[ -s "$TMPFILE" ]]; then
+        printf '[%s] Claude stdout: %s\n' "$DATE" \
+            "$(head -c 2000 "$TMPFILE" | tr '\n' ' ')" >> "$LOGFILE"
+    fi
     FAILURE_CLASS=$(classify_claude_failure "$CLAUDE_EXIT" "$ERRFILE")
     echo "[$DATE] Claude 호출 실패 class=${FAILURE_CLASS} exit=${CLAUDE_EXIT}" >> "$LOGFILE"
     case "$FAILURE_CLASS" in
@@ -657,22 +705,19 @@ fi
 if [[ "$RESOLUTION_TRACKING" == "0" ]]; then
     if [[ ! -s "$TMPFILE" ]] || ! grep -q '[^[:space:]]' "$TMPFILE"; then
         echo "[$DATE] 검색된 세션 없음 — 헤더만 기록" >> "$LOGFILE"
-        ensure_header
-        cat >> "$SUMMARY_FILE" <<EOF
-
+        cat > "$TMPFILE" <<EOF
 ---
 
 ## ${DATE} (${SEARCH_FROM} ~ ${DATE})
 
 _(작업 없음)_
 EOF
+        append_generated_summary "$TMPFILE"
         echo "[$DATE] ===== 완료 (빈 헤더) =====" >> "$LOGFILE"
         exit 0
     fi
 
-    ensure_header
-    echo "" >> "$SUMMARY_FILE"
-    cat "$TMPFILE" >> "$SUMMARY_FILE"
+    append_generated_summary "$TMPFILE"
     echo "[$DATE] 요약 추가 완료: $(date)" >> "$LOGFILE"
     echo "[$DATE] ===== 전체 완료 =====" >> "$LOGFILE"
     exit 0
@@ -696,15 +741,19 @@ if ! "$RESOLUTION_TRACKER" reconcile \
     --manifest "$MANIFEST_FILE" \
     --validated "$VALIDATED_FILE" \
     --next-state "$NEXT_STATE_FILE" >> "$LOGFILE" 2>&1; then
+    # 거부된 출력은 원인을 볼 수 있게 최근 1건만 남긴다.
+    if install -m 600 "$TMPFILE" "$REJECTED_FILE" 2>> "$LOGFILE"; then
+        echo "[$DATE] 거부된 출력 보관: ${REJECTED_FILE}" >> "$LOGFILE"
+    else
+        echo "[$DATE] 거부된 출력 보관 실패" >> "$LOGFILE"
+    fi
     echo "[$DATE] resolution tracker reconcile failed" >> "$LOGFILE"
     append_failure_summary other
     echo "[$DATE] ===== 완료 (resolution reconcile 실패) =====" >> "$LOGFILE"
     exit 0
 fi
 
-ensure_header
-echo "" >> "$SUMMARY_FILE"
-cat "$VALIDATED_FILE" >> "$SUMMARY_FILE"
+append_generated_summary "$VALIDATED_FILE"
 
 if ! mv -fT "$NEXT_STATE_FILE" "$UNRESOLVED_STATE_FILE"; then
     echo "[$DATE] resolution state replace failed after summary append" >> "$LOGFILE"

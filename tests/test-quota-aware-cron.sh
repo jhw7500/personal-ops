@@ -59,6 +59,25 @@ case "${CLAUDE_STUB_MODE:-success}" in
         printf '%s\n' "You've hit your weekly limit · resets 2pm (Asia/Seoul)" >&2
         exit 1
         ;;
+    # claude --print는 오류 문구를 stdout으로 내보낸다. stderr에는 경고만 나온다.
+    # 2.1.x에서 없는 모델명으로 호출해 확인(2026-12-24): rc=1, stdout=오류, stderr=경고.
+    stdout-model)
+        printf '%s\n' 'Warning: claude.ai MCP servers blocked by enterprise policy' >&2
+        printf '%s\n' "There's an issue with the selected model (stub). It may not exist."
+        exit 1
+        ;;
+    stdout-long)
+        printf 'x%.0s' {1..5000}
+        exit 1
+        ;;
+    warn-without-newline)
+        printf '%s' 'Warning: no newline at the end' >&2
+        ;;
+    stdout-quota)
+        printf '%s\n' 'Warning: claude.ai MCP servers blocked by enterprise policy' >&2
+        printf '%s\n' "You've hit your weekly limit · resets 2pm (Asia/Seoul)"
+        exit 1
+        ;;
     quota-api)
         printf '%s\n' 'rate_limit_error: Credit balance is too low' >&2
         exit 1
@@ -244,9 +263,21 @@ run_session_summary() {
         runtime_tracker="${runtime_case}/${TEST_TRACKER_BASENAME}"
     fi
 
+    local remote_args=("REMOTE_HOSTS= ")
+    local bind_args=()
+    if [[ -n "${TEST_REMOTE_HOSTS_DEFAULT:-}" ]]; then
+        remote_args=(-u REMOTE_HOSTS)
+    elif [[ -n "${TEST_REMOTE_HOSTS:-}" ]]; then
+        remote_args=("REMOTE_HOSTS=${TEST_REMOTE_HOSTS}")
+    fi
+    if [[ -n "${TEST_FAKE_PROGRAM:-}" ]]; then
+        bind_args=(--ro-bind "${case_dir}/${TEST_FAKE_PROGRAM}" "/usr/bin/${TEST_FAKE_PROGRAM}")
+    fi
+
     sandbox_run "$case_dir" \
         "$SESSION_SUMMARY_SCRIPT" \
-        env \
+        "${bind_args[@]}" \
+        env "${remote_args[@]}" \
         CLAUDE_STUB_CALLS="${runtime_case}/calls" \
         CLAUDE_STUB_MODE="$mode" \
         CLAUDE_STUB_SLEEP="$sleep_seconds" \
@@ -260,13 +291,12 @@ run_session_summary() {
         SESSION_SUMMARY_TIMEOUT_SECONDS="$timeout_seconds" \
         SESSION_SUMMARY_TIMEOUT_KILL_AFTER_SECONDS="$kill_after_seconds" \
         SESSION_SUMMARY_QUOTA_BACKOFF_SECONDS="${TEST_QUOTA_BACKOFF_SECONDS:-21600}" \
-        SESSION_SUMMARY_AUTH_BACKOFF_SECONDS="${TEST_AUTH_BACKOFF_SECONDS:-86400}" \
+        SESSION_SUMMARY_AUTH_BACKOFF_SECONDS= \
         INCLUDE_OPENCODE=0 \
         OPENCODE_DB="${runtime_case}/opencode.db" \
         INCLUDE_CC="${TEST_INCLUDE_CC:-0}" \
         CC_PROJECTS_DIR="${runtime_case}/cc-projects" \
-        INCLUDE_COMMITS="${TEST_INCLUDE_COMMITS:-0}" \
-        REMOTE_HOSTS=" "
+        INCLUDE_COMMITS="${TEST_INCLUDE_COMMITS:-0}"
 }
 
 run_session_rotate() {
@@ -595,7 +625,7 @@ test_summary_quota_creates_six_hour_backoff() {
     fi
 }
 
-test_summary_auth_creates_twenty_four_hour_backoff() {
+test_summary_auth_creates_six_hour_backoff() {
     local case_dir marker now until
     case_dir=$(new_case)
     now=$(date +%s)
@@ -606,8 +636,8 @@ test_summary_auth_creates_twenty_four_hour_backoff() {
     assert_equals 1 "$(call_count "${case_dir}/calls")" "auth backoff call count" || return 1
     assert_contains "$marker" 'reason=auth' || return 1
     until=$(awk -F= '$1 == "until_epoch" {print $2}' "$marker")
-    if (( until < now + 86390 || until > now + 86430 )); then
-        printf '  auth backoff is not twenty-four hours: %s\n' "$until" >&2
+    if (( until < now + 21590 || until > now + 21630 )); then
+        printf '  auth backoff is not six hours: %s\n' "$until" >&2
         return 1
     fi
 }
@@ -620,7 +650,7 @@ test_summary_auth_backoff_is_anchored_to_run_start() {
 
     started=$(awk -F= '$1 == "started_epoch" {print $2}' "$marker")
     until=$(awk -F= '$1 == "until_epoch" {print $2}' "$marker")
-    assert_equals 86400 "$(( until - started ))" "auth backoff anchor" || return 1
+    assert_equals 21600 "$(( until - started ))" "auth backoff anchor" || return 1
 }
 
 test_summary_classifies_real_quota_error_corpus() {
@@ -641,6 +671,24 @@ test_summary_classifies_real_auth_error_corpus() {
         marker="${case_dir}/module/state/claude-backoff"
         assert_contains "$marker" 'reason=auth' || return 1
     done
+}
+
+test_summary_records_stdout_errors_without_classifying() {
+    local case_dir log
+    case_dir=$(new_case)
+    run_session_summary "$case_dir" stdout-model >/dev/null 2>&1 || return 1
+    log="${case_dir}/module/logs/summary.log"
+    assert_contains "$log" "There's an issue with the selected model (stub)" || return 1
+    assert_contains "$log" 'Claude 호출 실패 class=other exit=1' || return 1
+
+    # stdout에는 모델 본문이 섞일 수 있어 분류와 호출 보류에는 쓰지 않는다.
+    case_dir=$(new_case)
+    run_session_summary "$case_dir" stdout-quota >/dev/null 2>&1 || return 1
+    assert_contains "${case_dir}/module/logs/summary.log" "You've hit your weekly limit" || return 1
+    if [[ -e "${case_dir}/module/state/claude-backoff" ]]; then
+        printf '  stdout text created a backoff marker\n' >&2
+        return 1
+    fi
 }
 
 test_summary_classifies_timeout() {
@@ -891,6 +939,218 @@ test_summary_reconcile_failure_never_publishes_generated_output() {
     fi
 }
 
+test_summary_publishes_when_model_adds_explanation() {
+    local case_dir summary
+    case_dir=$(new_case)
+    seed_resolution_case "$case_dir"
+    printf '\n%s\n' '해결 처리 근거: 후보 커밋이 항목을 해결합니다.' >> "${case_dir}/stub-output"
+
+    TEST_INCLUDE_CC=1 run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+
+    summary="${case_dir}/module/logs/session-summary.md"
+    assert_contains "$summary" '- **gstApp**: 설정 검증 수정' || return 1
+    assert_not_contains "$summary" '해결 처리 근거' || return 1
+    assert_not_contains "$summary" '요약 실패' || return 1
+    assert_contains "${case_dir}/module/logs/summary.log" '해결 처리 근거: 후보 커밋이'
+}
+
+test_summary_keeps_rejected_output_for_diagnosis() {
+    local case_dir rejected
+    case_dir=$(new_case)
+    printf '%s\n' '---' '' \
+        "## $(date +%Y-%m-%d) ($(date -d yesterday +%Y-%m-%d) ~ $(date +%Y-%m-%d))" '' \
+        '### 미완료 항목' \
+        '- [x] 필드가 부족한 완료 — unknown [resolved by deadbee]' \
+        > "${case_dir}/stub-output"
+
+    run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+
+    rejected="${case_dir}/module/state/rejected-generated.md"
+    assert_contains "${case_dir}/module/logs/session-summary.md" '_(요약 실패: other' || return 1
+    cmp -s "${case_dir}/stub-output" "$rejected" || {
+        printf '  rejected output was not kept verbatim\n' >&2
+        return 1
+    }
+    assert_equals 600 "$(stat -c %a "$rejected")" "rejected output mode"
+}
+
+today_heading_count() {
+    grep -c "^## $(date +%Y-%m-%d) ($(date -d yesterday +%Y-%m-%d) ~" "$1" || true
+}
+
+test_summary_caps_logged_stdout() {
+    local case_dir
+    case_dir=$(new_case)
+    run_session_summary "$case_dir" stdout-long >/dev/null 2>&1 || return 1
+
+    assert_equals 2000 "$(grep 'Claude stdout:' "${case_dir}/module/logs/summary.log" | tr -cd x | wc -c)" \
+        "logged stdout length"
+}
+
+test_summary_marks_failure_when_rejected_output_cannot_be_kept() {
+    local case_dir
+    case_dir=$(new_case)
+    printf '%s\n' '---' '' "## $(date +%Y-%m-%d)" '' '### 미완료 항목' '- [ ] 필드가 부족한 항목' \
+        > "${case_dir}/stub-output"
+    printf '%s\n' '#!/bin/bash' 'exit 1' > "${case_dir}/install"
+    chmod +x "${case_dir}/install"
+
+    TEST_FAKE_PROGRAM=install run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+
+    assert_contains "${case_dir}/module/logs/session-summary.md" '_(요약 실패: other' || return 1
+    assert_contains "${case_dir}/module/logs/summary.log" '거부된 출력 보관 실패'
+}
+
+test_retry_skips_success_logged_after_unterminated_warning() {
+    local case_dir
+    case_dir=$(new_case)
+    TEST_RESOLUTION_TRACKING=0 run_session_summary "$case_dir" warn-without-newline >/dev/null 2>&1 || return 1
+    TEST_RESOLUTION_TRACKING=0 SANDBOX_SCRIPT_ARG=retry \
+        run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+
+    assert_equals 1 "$(call_count "${case_dir}/calls")" "retry after unterminated warning calls"
+}
+
+test_retry_ignores_success_text_quoted_in_log() {
+    local case_dir today
+    case_dir=$(new_case)
+    today=$(date +%Y-%m-%d)
+    printf '[%s] Claude stdout: [%s] 요약 추가 완료: quoted\n' "$today" "$today" \
+        > "${case_dir}/module/logs/summary.log"
+    SANDBOX_SCRIPT_ARG=retry run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+
+    assert_equals 1 "$(call_count "${case_dir}/calls")" "retry with quoted success calls"
+}
+
+test_retry_skips_a_day_that_already_succeeded() {
+    local case_dir
+    case_dir=$(new_case)
+    run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+    SANDBOX_SCRIPT_ARG=retry run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+
+    assert_equals 1 "$(call_count "${case_dir}/calls")" "retry after success calls" || return 1
+    assert_equals 1 "$(today_heading_count "${case_dir}/module/logs/session-summary.md")" \
+        "headings after retry" || return 1
+}
+
+test_retry_publishes_a_day_that_failed() {
+    local case_dir summary
+    case_dir=$(new_case)
+    run_session_summary "$case_dir" stdout-quota >/dev/null 2>&1 || return 1
+    SANDBOX_SCRIPT_ARG=retry run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+
+    summary="${case_dir}/module/logs/session-summary.md"
+    assert_equals 2 "$(call_count "${case_dir}/calls")" "retry after failure calls" || return 1
+    assert_contains "$summary" '- **stub**: 완료'
+}
+
+test_retry_that_fails_again_adds_no_second_failure_note() {
+    local case_dir
+    case_dir=$(new_case)
+    run_session_summary "$case_dir" stdout-model >/dev/null 2>&1 || return 1
+    SANDBOX_SCRIPT_ARG=retry run_session_summary "$case_dir" stdout-model >/dev/null 2>&1 || return 1
+
+    assert_equals 2 "$(call_count "${case_dir}/calls")" "second failure calls" || return 1
+    assert_equals 1 "$(grep -c '요약 실패' "${case_dir}/module/logs/session-summary.md")" \
+        "failure notes" || return 1
+}
+
+test_retry_skips_success_after_rotate() {
+    local case_dir
+    case_dir=$(new_case)
+    run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+    run_session_rotate "$case_dir" >/dev/null 2>&1 || return 1
+    if [[ -e "${case_dir}/module/logs/session-summary.md" ]]; then
+        printf '  precondition: rotate left the summary in place\n' >&2
+        return 1
+    fi
+    SANDBOX_SCRIPT_ARG=retry run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+
+    assert_equals 1 "$(call_count "${case_dir}/calls")" "retry after rotate calls"
+}
+
+test_retry_skips_summary_whose_state_replace_failed() {
+    local case_dir
+    case_dir=$(new_case)
+    mkdir "${case_dir}/module/state/unresolved-items.json"
+    run_session_summary "$case_dir" >/dev/null 2>&1 && return 1
+    SANDBOX_SCRIPT_ARG=retry run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+
+    assert_equals 1 "$(call_count "${case_dir}/calls")" "retry after state failure calls" || return 1
+    assert_equals 1 "$(today_heading_count "${case_dir}/module/logs/session-summary.md")" \
+        "headings after state failure" || return 1
+}
+
+test_retry_skips_empty_day_with_tracking_off() {
+    local case_dir
+    case_dir=$(new_case)
+    : > "${case_dir}/stub-output"
+    TEST_RESOLUTION_TRACKING=0 run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+    TEST_RESOLUTION_TRACKING=0 SANDBOX_SCRIPT_ARG=retry \
+        run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+
+    assert_equals 1 "$(call_count "${case_dir}/calls")" "retry after empty day calls"
+}
+
+test_retry_ignores_success_of_another_day() {
+    local case_dir
+    case_dir=$(new_case)
+    printf '[%s] 요약 추가 완료: earlier\n' "$(date -d yesterday +%Y-%m-%d)" \
+        > "${case_dir}/module/logs/summary.log"
+    SANDBOX_SCRIPT_ARG=retry run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+
+    assert_equals 1 "$(call_count "${case_dir}/calls")" "retry without a run today calls"
+}
+
+test_summary_defaults_to_this_server_and_says_so() {
+    local case_dir summary heading
+    case_dir=$(new_case)
+    TEST_REMOTE_HOSTS_DEFAULT=1 run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+
+    summary="${case_dir}/module/logs/session-summary.md"
+    assert_not_contains "${case_dir}/module/logs/summary.log" '원격 동기화' || return 1
+    heading="## $(date +%Y-%m-%d) ($(date -d yesterday +%Y-%m-%d) ~ $(date +%Y-%m-%d))"
+    assert_equals "$(printf '%s\n\n%s\n\n%s' "$heading" '> 이 서버 작업만 포함' '### 작업 내역')" \
+        "$(grep -Fx -A4 "$heading" "$summary")" "scope line under the date" || return 1
+}
+
+test_summary_says_one_server_for_every_heading_form() {
+    local case_dir today
+    today=$(date +%Y-%m-%d)
+
+    # 기간 없는 날짜 제목도 검증을 통과한다.
+    case_dir=$(new_case)
+    printf '%s\n' '---' '' "## ${today}" '' '### 작업 내역' '- **stub**: 완료' > "${case_dir}/stub-output"
+    run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+    assert_contains "${case_dir}/module/logs/session-summary.md" '> 이 서버 작업만 포함' || return 1
+
+    case_dir=$(new_case)
+    : > "${case_dir}/stub-output"
+    TEST_RESOLUTION_TRACKING=0 run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+    assert_contains "${case_dir}/module/logs/session-summary.md" '_(작업 없음)_' || return 1
+    assert_contains "${case_dir}/module/logs/session-summary.md" '> 이 서버 작업만 포함' || return 1
+
+    case_dir=$(new_case)
+    printf '%s\n' '#!/bin/bash' 'exit 12' > "${case_dir}/rsync"
+    chmod +x "${case_dir}/rsync"
+    TEST_REMOTE_HOSTS=other-pc TEST_FAKE_PROGRAM=rsync \
+        run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+    assert_contains "${case_dir}/module/logs/session-summary.md" '> 이 서버 작업만 포함'
+}
+
+test_summary_with_synced_remote_does_not_claim_one_server() {
+    local case_dir
+    case_dir=$(new_case)
+    printf '%s\n' '#!/bin/bash' 'exit 0' > "${case_dir}/rsync"
+    chmod +x "${case_dir}/rsync"
+    TEST_REMOTE_HOSTS=other-pc TEST_FAKE_PROGRAM=rsync \
+        run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+
+    assert_contains "${case_dir}/module/logs/summary.log" '원격 동기화 OK: other-pc' || return 1
+    assert_contains "${case_dir}/module/logs/session-summary.md" '- **stub**: 완료' || return 1
+    assert_not_contains "${case_dir}/module/logs/session-summary.md" '이 서버 작업만 포함'
+}
+
 test_summary_tracking_toggle_preserves_direct_append() {
     local case_dir summary
     case_dir=$(new_case)
@@ -956,10 +1216,11 @@ run_test test_codex_init_trims_log_to_max_lines
 run_test test_summary_uses_one_bounded_low_effort_call
 run_test test_summary_serializes_overlapping_runs
 run_test test_summary_quota_creates_six_hour_backoff
-run_test test_summary_auth_creates_twenty_four_hour_backoff
+run_test test_summary_auth_creates_six_hour_backoff
 run_test test_summary_auth_backoff_is_anchored_to_run_start
 run_test test_summary_classifies_real_quota_error_corpus
 run_test test_summary_classifies_real_auth_error_corpus
+run_test test_summary_records_stdout_errors_without_classifying
 run_test test_summary_classifies_timeout
 run_test test_summary_hard_kills_term_ignoring_process
 run_test test_summary_rotate_waits_for_running_summary
@@ -972,6 +1233,22 @@ run_test test_summary_publishes_supported_resolution_and_state_once
 run_test test_summary_downgrades_unsupported_resolution
 run_test test_summary_prepare_failure_skips_model_and_publication
 run_test test_summary_reconcile_failure_never_publishes_generated_output
+run_test test_summary_publishes_when_model_adds_explanation
+run_test test_summary_keeps_rejected_output_for_diagnosis
+run_test test_summary_caps_logged_stdout
+run_test test_summary_marks_failure_when_rejected_output_cannot_be_kept
+run_test test_retry_skips_success_logged_after_unterminated_warning
+run_test test_retry_ignores_success_text_quoted_in_log
+run_test test_retry_skips_a_day_that_already_succeeded
+run_test test_retry_publishes_a_day_that_failed
+run_test test_retry_that_fails_again_adds_no_second_failure_note
+run_test test_retry_skips_success_after_rotate
+run_test test_retry_skips_summary_whose_state_replace_failed
+run_test test_retry_skips_empty_day_with_tracking_off
+run_test test_retry_ignores_success_of_another_day
+run_test test_summary_defaults_to_this_server_and_says_so
+run_test test_summary_says_one_server_for_every_heading_form
+run_test test_summary_with_synced_remote_does_not_claim_one_server
 run_test test_summary_tracking_toggle_preserves_direct_append
 run_test test_summary_state_replace_failure_is_not_silent
 

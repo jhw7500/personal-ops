@@ -7,7 +7,7 @@
 | 모듈 | 목적 | 실행 방식 |
 |------|------|-----------|
 | [`cli-init/`](./cli-init/) | Claude 인증 상태 확인 + Codex CLI 워밍업 | crontab (매일 06/11시) |
-| [`session-summary/`](./session-summary/) | Claude 세션 요약 자동화 (Claude Code + opencode) | crontab (매일 09:00, 수요일 09:10 로테이트) |
+| [`session-summary/`](./session-summary/) | Claude 세션 요약 자동화 (Claude Code + opencode) | crontab (매일 09:00, 실패한 날 15:10 재시도, 수요일 09:10 로테이트) |
 | [`email-briefing/`](./email-briefing/) | 이메일 브리핑 + 회의 준비 자료 | 수동 실행 |
 | [`mirror-sync/`](./mirror-sync/) | github → gitlab 큐레이션 미러 싱크 (4분류 + 어서션, push 제외) | 수동 실행 |
 | [`scripts/`](./scripts/) | 호스트 운영 유틸 (계정 리소스 제한, wlan0 워치독·진단) | 수동 · systemd 상주 |
@@ -25,9 +25,10 @@ TZ=Asia/Seoul
 0 11 * * * /home/jhw/ai/opencode/projects/personal-ops/cli-init/codex-init.sh
 #0 16 * * * /home/jhw/ai/opencode/projects/personal-ops/cli-init/codex-init.sh
 
-# 세션 요약 (매일 요약, 수 로테이트)
+# 세션 요약 (매일 요약, 수 로테이트, 실패한 날 재시도)
 0 9 * * *   /home/jhw/ai/opencode/projects/personal-ops/session-summary/session-summary.sh
 10 9 * * 3  /home/jhw/ai/opencode/projects/personal-ops/session-summary/session-summary.sh rotate
+10 15 * * * /home/jhw/ai/opencode/projects/personal-ops/session-summary/session-summary.sh retry
 ```
 
 Claude 관련 예약 작업의 모델 호출 상한은 다음과 같다.
@@ -35,7 +36,7 @@ Claude 관련 예약 작업의 모델 호출 상한은 다음과 같다.
 | 작업 | 실행당 모델 호출 | 하루 최대(현재 cron) | 보호 장치 |
 |---|---:|---:|---|
 | `claude-init.sh` | 0회 | 0회 | 비생성 auth status, flock, 20초 timeout + 5초 후 강제 종료 |
-| `session-summary.sh` | 최대 1회 | 최대 1회 | Haiku/low, 64 KiB 입력, 180초 timeout + 5초 후 강제 종료, quota/auth backoff |
+| `session-summary.sh` | 최대 1회 | 최대 2회(아침에 실패한 날만 재시도) | Haiku/low, 64 KiB 입력, 180초 timeout + 5초 후 강제 종료, quota/auth backoff |
 
 `session-summary.sh rotate`는 파일 이동만 수행하며 모델을 호출하지 않는다.
 

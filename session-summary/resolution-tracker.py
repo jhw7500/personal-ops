@@ -1132,25 +1132,37 @@ def _incomplete_section(lines: list[str]) -> tuple[int, int, bool]:
 
 def _generated_entries(
     lines: list[str], start: int, end: int, section_exists: bool
-) -> list[tuple[str, str | None]]:
+) -> tuple[list[tuple[str, str | None]], int]:
     entries: list[tuple[str, str | None]] = []
+    dropped = 0
     index = start + 1 if section_exists else start
     while index < end:
         line = lines[index]
         if not line.strip():
             index += 1
             continue
-        if not line.startswith("- ["):
-            raise TrackerError("unsafe content in generated incomplete section")
+        if OPEN_RE.match(line.strip()):
+            line = line.strip()
+        elif not line.startswith("- ["):
+            # The model sometimes explains itself here. Losing that line is
+            # better than losing the whole day, so report it and go on.
+            print(
+                f"resolution tracker: dropped line {index + 1} in generated "
+                f"incomplete section: {line}",
+                file=sys.stderr,
+            )
+            dropped += 1
+            index += 1
+            continue
         marker_id = None
         if index + 1 < end:
-            marker_match = MARKER_RE.match(lines[index + 1])
+            marker_match = MARKER_RE.match(lines[index + 1].strip())
             if marker_match:
                 marker_id = marker_match.group("id")
                 index += 1
         entries.append((line, marker_id))
         index += 1
-    return entries
+    return entries, dropped
 
 
 def _authorized_candidate(
@@ -1239,7 +1251,7 @@ def reconcile(args: argparse.Namespace) -> None:
     if resolved_on != manifest["prepared_on"]:
         raise TrackerError("generated date does not match prepared date")
     section_start, section_end, section_exists = _incomplete_section(lines)
-    generated_entries = _generated_entries(
+    generated_entries, dropped_count = _generated_entries(
         lines, section_start, section_end, section_exists
     )
     manifest_ids = {item["id"] for item in manifest["items"]}
@@ -1377,6 +1389,13 @@ def reconcile(args: argparse.Namespace) -> None:
     next_items = open_items + resolved_items[:RESOLVED_LIMIT]
 
     replacement = ["### 미완료 항목", *canonical_lines]
+    if dropped_count:
+        replacement.extend(
+            (
+                "",
+                f"_(형식에 맞지 않는 {dropped_count}줄 제외, see logs/summary.log)_",
+            )
+        )
     if section_end < len(lines):
         replacement.append("")
     validated_lines = lines[:section_start] + replacement + lines[section_end:]
