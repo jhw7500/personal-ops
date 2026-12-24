@@ -26,7 +26,7 @@ from host_runtime_config import HostRuntimeError, REGISTERED_MODULES
 from host_runtime_operations import HostRuntimeOperations
 from host_runtime_tools import HOST_RUNTIME_TOOL_SPECS
 from jobs import JobManager
-from project_state import KNOWN_TOOLS, PROJECTLESS_TOOLS, ProjectState
+from project_state import ACTIVITY_CODE, KNOWN_TOOLS, PROJECTLESS_TOOLS, ProjectState
 import workspace_tools
 from workspace_paths import WorkspaceError
 
@@ -1329,9 +1329,12 @@ async def serve(projects):
                     raise
         return await worker.request(project, name, arguments)
 
-    def record_activity(project, name, phase, call_id):
+    def record_activity(project, name, phase, call_id, code=None):
+        # Only a fixed denial code is kept; any other text could carry call data.
+        if not isinstance(code, str) or not ACTIVITY_CODE.fullmatch(code):
+            code = None
         try:
-            project_state.record_activity(project, name, phase, call_id)
+            project_state.record_activity(project, name, phase, call_id, code)
         except Exception:
             print("MCP activity recording failed", file=sys.stderr, flush=True)
 
@@ -1355,13 +1358,18 @@ async def serve(projects):
             if should_record:
                 await asyncio.to_thread(record_activity, activity_project, name, "canceled", call_id)
             raise
-        except Exception:
+        except Exception as exc:
             if should_record:
-                await asyncio.to_thread(record_activity, activity_project, name, "failed", call_id)
+                await asyncio.to_thread(record_activity, activity_project, name, "failed", call_id,
+                                        getattr(exc, "code", None))
             raise
         if should_record:
-            phase = "failed" if getattr(result, "isError", False) else "completed"
-            await asyncio.to_thread(record_activity, activity_project, name, phase, call_id)
+            if getattr(result, "isError", False):
+                await asyncio.to_thread(record_activity, activity_project, name, "failed", call_id,
+                                        (result.structuredContent or {}).get("code"))
+            else:
+                await asyncio.to_thread(
+                    record_activity, activity_project, name, "completed", call_id)
         return result
 
     sdk_call_tool = server.request_handlers[types.CallToolRequest]
@@ -1386,7 +1394,8 @@ async def serve(projects):
                 if project in projects:
                     call_id = uuid.uuid4().hex
                     await asyncio.to_thread(record_activity, project, request.params.name, "started", call_id)
-                    await asyncio.to_thread(record_activity, project, request.params.name, "failed", call_id)
+                    await asyncio.to_thread(
+                        record_activity, project, request.params.name, "failed", call_id, exc.code)
                 return types.ServerResult(types.CallToolResult(**workspace_tools.result(
                     {"status": "denied", "code": exc.code}, error=True)))
         if request.params.name in access_approvals.names:

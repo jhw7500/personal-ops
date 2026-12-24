@@ -1,3 +1,4 @@
+import json
 import multiprocessing
 import os
 from pathlib import Path
@@ -248,6 +249,29 @@ class ProjectStateTest(unittest.TestCase):
         for limit in (0, True, 1001):
             with self.assertRaises(ValueError):
                 self.store.list_activity("alpha", limit)
+
+    def test_failed_activity_keeps_only_a_fixed_reason_code(self):
+        self.store.record_activity("alpha", "read_file", "started", "call-1")
+        self.store.record_activity(
+            "alpha", "read_file", "failed", "call-1", code="WORKSPACE_BINARY_FILE")
+        self.store.record_activity("alpha", "read_file", "failed", "call-2")
+        rows = self.store.list_activity("alpha")["events"]
+        self.assertEqual([row.get("code") for row in rows], [None, "WORKSPACE_BINARY_FILE", None])
+        self.assertEqual(set(rows[1]), {"project", "tool", "phase", "call_id", "time", "code"})
+        self.assertNotIn("code", rows[0])
+        for phase, code in (("completed", "OK"), ("started", "OK"), ("failed", "/home/x"),
+                            ("failed", "lower"), ("failed", "A" * 65), ("failed", "A\n"),
+                            ("failed", "")):
+            with self.subTest(phase=phase, code=code), self.assertRaises(ValueError):
+                self.store.record_activity("alpha", "read_file", phase, "call-3", code=code)
+        base = {"project": "alpha", "tool": "read_file", "call_id": "call-4",
+                "time": "2026-12-24T00:00:00+00:00"}
+        with self.store.activity_path.open("a", encoding="utf-8") as stream:
+            for extra in ({"phase": "failed", "code": "bad text"},
+                          {"phase": "completed", "code": "OK"},
+                          {"phase": "failed", "detail": "OK"}):
+                stream.write(json.dumps({**base, **extra}) + "\n")
+        self.assertEqual(len(self.store.list_activity("alpha")["events"]), 3)
 
     def test_schema_and_rollout_activity_is_recorded_without_execution_inputs(self):
         tools = ['get_db_migration_status', 'get_predecessor_migration_status',

@@ -416,7 +416,7 @@ globalThis.HostOperationsView = (() => {
     if (!data.events.length && !(data.records || []).length) $('activity').textContent = '기록된 MCP 호출이 없습니다.';
     for (const event of data.events) {
       const li = document.createElement('li');
-      li.textContent = `${event.time} · ${event.tool} · ${phases[event.phase] || event.phase}`;
+      li.textContent = `${event.time} · ${event.tool} · ${phases[event.phase] || event.phase}${event.code ? ` (${event.code})` : ''}`;
       $('activity').append(li);
     }
     for (const record of data.records || []) {

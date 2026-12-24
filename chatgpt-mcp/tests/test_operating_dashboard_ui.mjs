@@ -103,7 +103,7 @@ function hostExecution(project, overrides = {}) {
     ...overrides};
 }
 
-async function loadAdmin({pathname = '/', search = '', hostRoute} = {}) {
+async function loadAdmin({pathname = '/', search = '', hostRoute, events = []} = {}) {
   const {doc, byId} = makeDocument();
   const updates = []; let options;
   const windowListeners = {};
@@ -120,7 +120,7 @@ async function loadAdmin({pathname = '/', search = '', hostRoute} = {}) {
       '/api/memory': {content: '', revision: 0, updated_at: null},
       '/api/progress': progress,
       '/api/jobs': {jobs: [{job_id: 'job-1', state: 'running', preset: 'test', created_at: 'now'}]},
-      '/api/activity': {events: [], records: []},
+      '/api/activity': {events, records: []},
       '/api/changes': {available: false, error: '', files: []},
       '/api/host-operations': {project: 'tossApp', target: 'tarororo-test', plans: []},
       '/api/registered-targets': {project, enabled: false, reason: 'REGISTRY_NOT_CONFIGURED', targets: []},
@@ -244,6 +244,18 @@ test('a failed host read older than the liveness window cannot leave the overvie
   assert.equal(app.byId.get('overview-active-count').textContent, '0');
   assert.equal(app.byId.get('overview-failure-count').textContent, '0');
   assert.match(app.byId.get('overview-observation-state').textContent, /마지막 성공.*현재 조회 지연/);
+});
+
+test('a failed call shows its recorded reason code and other calls stay unchanged', async () => {
+  const call = (call_id, phase, extra = {}) => ({project: 'alpha', tool: 'search_for_pattern', phase,
+    call_id, time: '2026-10-15T01:09:00+00:00', ...extra});
+  const app = await loadAdmin({events: [call('1', 'failed', {code: 'WORKSPACE_PATTERN_INVALID'}),
+    call('2', 'failed'), call('3', 'completed')]});
+  const lines = app.byId.get('activity').children.map(item => item.textContent);
+  assert.equal(lines.length, 3);
+  assert.match(lines[0], / \(WORKSPACE_PATTERN_INVALID\)$/);
+  assert.doesNotMatch(lines[1], /\(|undefined/);
+  assert.doesNotMatch(lines[2], /\(|undefined/);
 });
 
 test('map callbacks open the appropriate execution inspector without duplicating the workroom', async () => {

@@ -25,6 +25,7 @@ class WorkspaceRouterTests(unittest.IsolatedAsyncioTestCase):
             project = base / "alpha"
             project.joinpath("build/results").mkdir(parents=True)
             project.joinpath("source.txt").write_text("ordinary source")
+            project.joinpath("image.png").write_bytes(b"\x89PNG\xff\xfe")
             project.joinpath(".gitignore").write_text("build/\n.env\n")
             project.joinpath(".env").write_text("SYNTHETIC_SECRET_SHOULD_NOT_LEAK")
             project.joinpath("build/results/result.json").write_text(json.dumps({
@@ -83,6 +84,21 @@ class WorkspaceRouterTests(unittest.IsolatedAsyncioTestCase):
                             source = await client.call_tool("read_file", {"project": "alpha", "relative_path": "source.txt"})
                             self.assertFalse(source.isError)
                             self.assertIn("ordinary source", str(source))
+                            # Every default the catalog advertises must be accepted as given.
+                            for name, required in (
+                                    ("read_file", {"relative_path": "source.txt"}),
+                                    ("list_dir", {"relative_path": ".", "recursive": True}),
+                                    ("search_for_pattern", {"substring_pattern": "ordinary"})):
+                                properties = tools[name].inputSchema["properties"]
+                                defaults = {key: value["default"] for key, value in properties.items()
+                                            if "default" in value}
+                                self.assertEqual(defaults["max_answer_chars"], -1)
+                                accepted = await client.call_tool(
+                                    name, {"project": "alpha", **defaults, **required})
+                                self.assertFalse(accepted.isError, (name, accepted))
+                            self.assertEqual(accepted.structuredContent["match_count"], 1)
+                            self.assertEqual(accepted.structuredContent["skipped"],
+                                             {"WORKSPACE_BINARY_FILE": 1})
                             started = await client.call_tool("start_command", {"project": "alpha",
                                 "request_id": "sdk-output", "argv": ["bash", "-c", "printf published > /output/result.txt"],
                                 "writable_cwd": True})
@@ -123,6 +139,16 @@ class WorkspaceRouterTests(unittest.IsolatedAsyncioTestCase):
                                                 and row["phase"] == "failed" for row in records))
                             self.assertTrue(any(row["tool"] == "read_file" and row["phase"] == "failed"
                                                 for row in records))
+                            self.assertEqual(
+                                [row.get("code") for row in records
+                                 if row["tool"] == "read_file" and row["phase"] == "failed"],
+                                ["WORKSPACE_SOURCE_EXCLUDED", "SENSITIVE_PATH"])
+                            self.assertEqual(
+                                [row.get("code") for row in records
+                                 if row["tool"] == "confirm_workspace_access_approval"
+                                 and row["phase"] == "failed"], ["WORKSPACE_ARGUMENTS_INVALID"])
+                            self.assertFalse(any("code" in row for row in records
+                                                 if row["phase"] != "failed"))
                             self.assertNotIn("SYNTHETIC_PRIVATE_BAD_TOKEN", activity.read_text())
                             self.assertNotIn("SYNTHETIC_HIDDEN_VALUE", activity.read_text())
 

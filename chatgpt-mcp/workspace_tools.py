@@ -201,6 +201,21 @@ class WorkspaceTools:
                 raise WorkspaceError("WORKSPACE_ARTIFACT_REQUIRED")
         return target
 
+    def _grantable(self, snapshot, target):
+        """Refuse a request whose approval no tool could use afterwards."""
+        from workspace_files import is_ignored
+        for name, root in self.projects.items():
+            if target == root or not target.is_relative_to(root):
+                continue
+            registered = (root / rule["path"] for rule in snapshot.artifacts
+                          if rule["project"] == name)
+            if any(path.is_relative_to(target) or target.is_relative_to(path)
+                   for path in registered):
+                continue
+            if is_ignored(root, target.relative_to(root).as_posix(),
+                          is_directory=target.is_dir()):
+                raise WorkspaceError("WORKSPACE_ARTIFACT_REQUIRED")
+
     def file_tool(self, name, arguments):
         from workspace_files import WorkspaceFiles
         return WorkspaceFiles(self).call(name, arguments)
@@ -383,6 +398,7 @@ class WorkspaceTools:
                     except WorkspaceError as exc:
                         if exc.code != "WORKSPACE_SCOPE_REQUIRED":
                             raise
+                self._grantable(snapshot, candidate)
                 request = self.authority.request(project, args["path"], args["operations"],
                                                  args.get("duration_seconds", 2592000), args["purpose"],
                                                  snapshot.digest)
