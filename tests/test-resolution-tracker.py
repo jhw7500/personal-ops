@@ -1512,6 +1512,174 @@ class ResolutionTrackerReconcileTests(TrackerGitFixture, unittest.TestCase):
             self.validated.read_text(encoding="utf-8"),
         )
 
+    def test_reworded_item_with_detached_marker_is_not_stored_twice(self) -> None:
+        item, _ = self.prepare_supported_candidate()
+        self.generated.write_text(
+            "---\n\n"
+            "## 2026-05-12 (2026-05-11 ~ 2026-05-12)\n\n"
+            "### 미완료 항목\n"
+            "- [ ] bps 배열 길이가 서로 다름 — gstApp — 중\n"
+            "후보 커밋을 찾지 못했습니다.\n"
+            f"<!-- unresolved-id:{item['id']} -->\n",
+            encoding="utf-8",
+        )
+
+        result = self.run_reconcile()
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        state = json.loads(self.next_state.read_text(encoding="utf-8"))
+        self.assertEqual(
+            [(item["id"], "bps 배열 길이 불일치", "open")],
+            [
+                (record["id"], record["text"], record["status"])
+                for record in state["items"]
+            ],
+        )
+        validated = self.validated.read_text(encoding="utf-8")
+        self.assertIn(
+            "- [ ] bps 배열 길이 불일치 — gstApp — 중 [검증 필요]", validated
+        )
+        self.assertNotIn("서로 다름", validated)
+        self.assertRegex(result.stderr, r"dropped line 6 .*서로 다름")
+
+    def test_new_item_before_a_dropped_list_line_and_its_marker_is_kept(self) -> None:
+        # The marker belongs to the dropped list line, not to the new item.
+        item, _ = self.prepare_supported_candidate()
+        self.generated.write_text(
+            "---\n\n"
+            "## 2026-05-12 (2026-05-11 ~ 2026-05-12)\n\n"
+            "### 미완료 항목\n"
+            "- [ ] 새 할 일 — gstApp — 높\n"
+            "* [ ] bps 배열 길이 불일치 — gstApp — 중\n"
+            f"<!-- unresolved-id:{item['id']} -->\n",
+            encoding="utf-8",
+        )
+
+        result = self.run_reconcile()
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        state = json.loads(self.next_state.read_text(encoding="utf-8"))
+        self.assertEqual(
+            ["bps 배열 길이 불일치", "새 할 일"],
+            [record["text"] for record in state["items"]],
+        )
+
+    def test_date_heading_inside_incomplete_section_is_rejected(self) -> None:
+        item, _ = self.prepare_supported_candidate()
+        self.generated.write_text(
+            "---\n\n"
+            "### 미완료 항목\n"
+            "- [ ] bps 배열 길이 불일치 — gstApp — 중\n"
+            f"<!-- unresolved-id:{item['id']} -->\n\n"
+            "## 2026-05-12 (2026-05-11 ~ 2026-05-12)\n\n"
+            "### 작업 내역\n"
+            "- **gstApp**: 작업함\n",
+            encoding="utf-8",
+        )
+        self.validated.write_text("validated sentinel\n", encoding="utf-8")
+        self.next_state.write_text("state sentinel\n", encoding="utf-8")
+
+        result = self.run_reconcile()
+
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("one daily date heading", result.stderr)
+        self.assertEqual("validated sentinel\n", self.validated.read_text(encoding="utf-8"))
+        self.assertEqual("state sentinel\n", self.next_state.read_text(encoding="utf-8"))
+
+    def test_fence_around_the_whole_output_is_removed(self) -> None:
+        item, _ = self.prepare_supported_candidate()
+        day = (
+            "---\n\n"
+            "## 2026-05-12 (2026-05-11 ~ 2026-05-12)\n\n"
+            "### 결과물\n"
+            "```text\n커밋 1건\n```\n\n"
+            "### 미완료 항목\n"
+            "- [ ] bps 배열 길이 불일치 — gstApp — 중\n"
+            f"<!-- unresolved-id:{item['id']} -->\n"
+        )
+        memo = "\n### 기술 메모\n배열 길이는 실제 배열에서 파생한다.\n"
+        cases = {
+            "section last": ("```markdown\n" + day + "```\n", day),
+            "section not last": ("```\n" + day + memo + "```\n", day + memo),
+            "text around": (
+                "요약입니다.\n\n```markdown\n" + day + memo + "```\n\n이상입니다.\n",
+                "요약입니다.\n\n" + day + memo + "\n이상입니다.\n",
+            ),
+            "never closed": ("```markdown\n" + day, day),
+            "example after": (
+                "```markdown\n" + day + memo + "```\n\n예시:\n```bash\nls\n```\n",
+                day + memo + "\n예시:\n```bash\nls\n```\n",
+            ),
+            "longer fence": (
+                "````markdown\n" + day + memo + "```\nls\n```\n````\n",
+                day + memo + "```\nls\n```\n",
+            ),
+        }
+        for name, (generated, expected) in cases.items():
+            with self.subTest(name):
+                self.generated.write_text(generated, encoding="utf-8")
+
+                result = self.run_reconcile()
+
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(expected, self.validated.read_text(encoding="utf-8"))
+
+    def test_outer_fence_without_a_clear_end_is_rejected(self) -> None:
+        item, _ = self.prepare_supported_candidate()
+        self.generated.write_text(
+            "```markdown\n"
+            "---\n\n"
+            "## 2026-05-12 (2026-05-11 ~ 2026-05-12)\n\n"
+            "### 미완료 항목\n"
+            "- [ ] bps 배열 길이 불일치 — gstApp — 중\n"
+            f"<!-- unresolved-id:{item['id']} -->\n\n"
+            "### 기술 메모\n"
+            "```\n\n예시:\n```\nls\n```\n",
+            encoding="utf-8",
+        )
+
+        result = self.run_reconcile()
+
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("code fence", result.stderr)
+
+    def test_half_of_a_fence_in_the_incomplete_section_is_rejected(self) -> None:
+        item, _ = self.prepare_supported_candidate()
+        self.generated.write_text(
+            "---\n\n"
+            "## 2026-05-12 (2026-05-11 ~ 2026-05-12)\n\n"
+            "### 미완료 항목\n"
+            "- [ ] bps 배열 길이 불일치 — gstApp — 중\n"
+            f"<!-- unresolved-id:{item['id']} -->\n"
+            "```\n"
+            "### 기술 메모\n"
+            "배열 길이는 실제 배열에서 파생한다.\n"
+            "```\n",
+            encoding="utf-8",
+        )
+
+        result = self.run_reconcile()
+
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("code fence", result.stderr)
+
+    def test_inline_code_line_in_the_incomplete_section_is_only_dropped(self) -> None:
+        item, _ = self.prepare_supported_candidate()
+        self.generated.write_text(
+            "---\n\n"
+            "## 2026-05-12 (2026-05-11 ~ 2026-05-12)\n\n"
+            "### 미완료 항목\n"
+            "- [ ] bps 배열 길이 불일치 — gstApp — 중\n"
+            f"<!-- unresolved-id:{item['id']} -->\n"
+            "```bps[4]``` 길이는 아직 확인하지 못했다.\n",
+            encoding="utf-8",
+        )
+
+        result = self.run_reconcile()
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertNotIn("bps[4]", self.validated.read_text(encoding="utf-8"))
+
     def test_generated_date_must_match_manifest_prepared_on(self) -> None:
         item, _ = self.prepare_supported_candidate()
         manifest = json.loads(self.manifest.read_text(encoding="utf-8"))

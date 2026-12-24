@@ -54,6 +54,7 @@ OPEN_RE = re.compile(
     r"^- \[ \] (?P<text>.+?) — (?P<project>[^—]+?) — "
     r"(?P<priority>높|중|낮)(?: \[검증 필요\])?$"
 )
+LIST_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s")
 MARKER_RE = re.compile(
     r"^<!-- unresolved-id:(?P<id>unresolved-[0-9a-f]{12}) -->$"
 )
@@ -1107,6 +1108,44 @@ def _daily_date(lines: list[str]) -> str:
     return dates[0]
 
 
+def _fence(line: str) -> tuple[int, bool] | None:
+    """Return the length of a code fence line and whether it only can open a block."""
+    text = line.strip()
+    info = text.lstrip("`")
+    size = len(text) - len(info)
+    # A line with more backticks after the first run is inline code, not a fence.
+    return (size, bool(info)) if size >= 3 and "`" not in info else None
+
+
+def _strip_outer_fence(lines: list[str]) -> list[str]:
+    """Remove a code fence that wraps the whole answer, date heading included."""
+    heading = next(
+        index for index, line in enumerate(lines) if DATE_HEADING_RE.match(line)
+    )
+    before = [index for index in range(heading) if _fence(lines[index])]
+    if len(before) % 2 == 0:
+        return lines
+    outer_size = _fence(lines[before[-1]])[0]
+    inner_size = 0
+    ends = []
+    for index in range(heading + 1, len(lines)):
+        fence = _fence(lines[index])
+        if fence is None:
+            continue
+        size, opens = fence
+        if inner_size:
+            if not opens and size >= inner_size:
+                inner_size = 0
+        elif opens or size < outer_size:
+            inner_size = size
+        else:
+            ends.append(index)
+    if len(ends) > 1:
+        raise TrackerError("cannot tell where the outer code fence ends")
+    outer = {before[-1], *ends}
+    return [line for index, line in enumerate(lines) if index not in outer]
+
+
 def _incomplete_section(lines: list[str]) -> tuple[int, int, bool]:
     headings = [index for index, line in enumerate(lines) if line == "### 미완료 항목"]
     if len(headings) > 1:
@@ -1131,10 +1170,27 @@ def _incomplete_section(lines: list[str]) -> tuple[int, int, bool]:
 
 
 def _generated_entries(
-    lines: list[str], start: int, end: int, section_exists: bool
+    lines: list[str],
+    start: int,
+    end: int,
+    section_exists: bool,
+    known_ids: set[str],
 ) -> tuple[list[tuple[str, str | None]], int]:
     entries: list[tuple[str, str | None]] = []
     dropped = 0
+    dropped_fences = 0
+    # Line number of the last entry while it has no marker and only prose followed.
+    unmarked_entry: int | None = None
+
+    def drop(line_number: int, line: str) -> None:
+        nonlocal dropped
+        print(
+            f"resolution tracker: dropped line {line_number} in generated "
+            f"incomplete section: {line}",
+            file=sys.stderr,
+        )
+        dropped += 1
+
     index = start + 1 if section_exists else start
     while index < end:
         line = lines[index]
@@ -1146,12 +1202,18 @@ def _generated_entries(
         elif not line.startswith("- ["):
             # The model sometimes explains itself here. Losing that line is
             # better than losing the whole day, so report it and go on.
-            print(
-                f"resolution tracker: dropped line {index + 1} in generated "
-                f"incomplete section: {line}",
-                file=sys.stderr,
-            )
-            dropped += 1
+            drop(index + 1, line)
+            dropped_fences += _fence(line) is not None
+            marker_match = MARKER_RE.match(line.strip())
+            if (
+                marker_match
+                and marker_match.group("id") in known_ids
+                and unmarked_entry is not None
+            ):
+                # The entry restates this prior item. Keep the prior item only.
+                drop(unmarked_entry, entries.pop()[0])
+            if marker_match or LIST_RE.match(line):
+                unmarked_entry = None
             index += 1
             continue
         marker_id = None
@@ -1161,7 +1223,10 @@ def _generated_entries(
                 marker_id = marker_match.group("id")
                 index += 1
         entries.append((line, marker_id))
+        unmarked_entry = index + 1 if marker_id is None else None
         index += 1
+    if dropped_fences % 2:
+        raise TrackerError("half of a code fence is in the incomplete section")
     return entries, dropped
 
 
@@ -1248,13 +1313,14 @@ def reconcile(args: argparse.Namespace) -> None:
         raise TrackerError(f"cannot read generated markdown: {error}") from error
     lines = generated.splitlines()
     resolved_on = _daily_date(lines)
+    lines = _strip_outer_fence(lines)
     if resolved_on != manifest["prepared_on"]:
         raise TrackerError("generated date does not match prepared date")
     section_start, section_end, section_exists = _incomplete_section(lines)
-    generated_entries, dropped_count = _generated_entries(
-        lines, section_start, section_end, section_exists
-    )
     manifest_ids = {item["id"] for item in manifest["items"]}
+    generated_entries, dropped_count = _generated_entries(
+        lines, section_start, section_end, section_exists, manifest_ids
+    )
     generated_by_id: dict[str, list[str]] = {}
     unknown_entries: list[str] = []
     for line, marker_id in generated_entries:
@@ -1399,6 +1465,8 @@ def reconcile(args: argparse.Namespace) -> None:
     if section_end < len(lines):
         replacement.append("")
     validated_lines = lines[:section_start] + replacement + lines[section_end:]
+    # The heading is lost when the model puts it inside the incomplete section.
+    _daily_date(validated_lines)
     validated = "\n".join(validated_lines).rstrip() + "\n"
     next_state = {"schema": SCHEMA, "items": next_items}
     state_bytes = (

@@ -6,7 +6,7 @@
 
 | 모듈 | 목적 | 실행 방식 |
 |------|------|-----------|
-| [`cli-init/`](./cli-init/) | Claude 인증 상태 확인 + Codex CLI 워밍업 | crontab (매일 06/11시) |
+| [`cli-init/`](./cli-init/) | Claude 인증 상태 확인 + Codex CLI 워밍업 | 수동 실행 (crontab 항목은 꺼 둠) |
 | [`session-summary/`](./session-summary/) | Claude 세션 요약 자동화 (Claude Code + opencode) | crontab (매일 09:00, 실패한 날 15:10 재시도, 수요일 09:10 로테이트) |
 | [`email-briefing/`](./email-briefing/) | 이메일 브리핑 + 회의 준비 자료 | 수동 실행 |
 | [`mirror-sync/`](./mirror-sync/) | github → gitlab 큐레이션 미러 싱크 (4분류 + 어서션, push 제외) | 수동 실행 |
@@ -17,12 +17,12 @@
 ```cron
 TZ=Asia/Seoul
 
-# CLI 상태 확인 / 워밍업
-0 6  * * * /home/jhw/ai/opencode/projects/personal-ops/cli-init/claude-init.sh
-0 11 * * * /home/jhw/ai/opencode/projects/personal-ops/cli-init/claude-init.sh
+# CLI 상태 확인 / 워밍업 (꺼 둠)
+#0 6 * * * /home/jhw/ai/opencode/projects/personal-ops/cli-init/claude-init.sh
+#0 11 * * * /home/jhw/ai/opencode/projects/personal-ops/cli-init/claude-init.sh
 #0 16 * * * /home/jhw/ai/opencode/projects/personal-ops/cli-init/claude-init.sh
-0 6  * * * /home/jhw/ai/opencode/projects/personal-ops/cli-init/codex-init.sh
-0 11 * * * /home/jhw/ai/opencode/projects/personal-ops/cli-init/codex-init.sh
+#0 6 * * * /home/jhw/ai/opencode/projects/personal-ops/cli-init/codex-init.sh
+#0 11 * * * /home/jhw/ai/opencode/projects/personal-ops/cli-init/codex-init.sh
 #0 16 * * * /home/jhw/ai/opencode/projects/personal-ops/cli-init/codex-init.sh
 
 # 세션 요약 (매일 요약, 수 로테이트, 실패한 날 재시도)
