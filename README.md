@@ -38,13 +38,13 @@ Claude 관련 예약 작업의 모델 호출 상한은 다음과 같다.
 | `claude-init.sh` | 0회 | 0회 | 비생성 auth status, flock, 20초 timeout + 5초 후 강제 종료 |
 | `session-summary.sh` | 최대 1회 | 최대 2회(아침에 실패한 날만 재시도) | Haiku/low, 64 KiB 입력, 180초 timeout + 5초 후 강제 종료, quota/auth backoff |
 
-`session-summary.sh rotate`는 파일 이동만 수행하며 모델을 호출하지 않는다.
+`session-summary.sh rotate`는 파일을 옮기고 다른 디스크에 복사할 뿐 모델을 호출하지 않는다.
 
 ## 구조 규칙
 
 - 모듈마다 `README.md` 필수
 - 로그/출력물은 각 모듈의 `logs/` 또는 `output/` 하위 → `.gitignore`로 제외
-- 아카이브(영구 보존 대상)만 git 추적 — 예: `session-summary/archive/`
+- 세션 내용이 든 아카이브는 git에 넣지 않고 다른 디스크에 복사 — 예: `session-summary/archive/`
 
 ## 새 모듈 추가
 

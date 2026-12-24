@@ -9,6 +9,10 @@ Claude Code episodic-memory + opencode SQLite에서 전일 세션을 긁어와 �
   - opencode 통합: `INCLUDE_OPENCODE=1` (기본값). DB는 read-only로 직접 읽음 — opencode 바이너리/토큰 미사용. `0`으로 끄면 Claude Code 세션만 사용
   - 이전 `미완료 항목`은 stable ID와 로컬 Git patch 근거를 대조하고, 검증된 경우에만
     resolution commit을 표시
+  - Claude Code 세션마다 첫 메시지 300자와 마지막 답변의 끝 300자를 모델에 준다. 같은 문구로 여러 번
+    시작한 세션은 한 줄로 묶고 가장 늦은 세션의 답변을 쓴다. claude-mem 내부 세션은 뺀다
+  - 입력이 한도(`SESSION_SUMMARY_MAX_INPUT_BYTES`)를 넘으면 마지막 답변을 150자로 줄이고, 그래도 넘으면
+    답변을 뺀 다음 첫 메시지를 200자로 줄인다. 그래도 넘으면 모델을 부르지 않고 실패로 기록한다
   - 기본값은 이 서버의 세션만 요약하고 날짜 제목 아래에 `> 이 서버 작업만 포함`을 적는다.
     `REMOTE_HOSTS`에 호스트를 지정해 동기화에 성공한 날에는 이 줄을 적지 않는다
 - **재시도 모드** (`retry` 인자): `logs/summary.log`에 오늘 요약을 저장한 기록이 있으면 모델을
@@ -17,6 +21,8 @@ Claude Code episodic-memory + opencode SQLite에서 전일 세션을 긁어와 �
   - 수요일 09:00에 실패했다면 09:10 로테이트가 먼저 돌아 재시도 결과는 다음 주 파일에 들어간다
 - **로테이트 모드** (`rotate` 인자): `logs/session-summary.md`를 `archive/summary-<지난수>_<이번화>.md`로 이동
   - 이동 전에 검증된 open item을 원래 `opened_on`과 stable ID로 새 active summary에 이월
+  - 이동한 뒤 아카이브 전체를 `/opt/sda/backup/session-summary`에 복사한다. 디스크가 없거나 복사가
+    실패하면 `logs/summary.log`에 `아카이브 사본 실패`를 남기고 로테이트는 계속한다
   - 다음 요약은 mtime이 아니라 파일명의 보고 종료일로 선택한 최신 archive도 검증 입력으로 사용
 
 ## 미완료 항목 resolution 추적
@@ -25,6 +31,15 @@ Claude Code episodic-memory + opencode SQLite에서 전일 세션을 긁어와 �
 실행에서 후속 commit의 실제 patch를 확인한다. 모델은 준비된 후보 중 의미상 해결 commit을
 고르지만, 최종 출력은 item ID·repository·SHA가 manifest와 정확히 일치할 때만 허용된다.
 커밋 제목만 비슷하거나 Git 검증이 실패한 경우에는 해결 처리하지 않는다.
+
+새 항목은 마지막 답변이 남은 일·확인할 일·사용자 결정 대기를 말한 경우에 하루 5건까지 더한다. 넘치면
+`높`, `중`, `낮` 순으로 남기고 뺀 항목은 `logs/summary.log`에 적는다.
+
+열린 항목은 다음 두 경우에 목록에서 빠진다. 지난 요약과 아카이브에는 그대로 남는다.
+
+- 처음 적은 날부터 7일이 지났을 때. 해결된 항목이라는 뜻은 아니다
+- `state/closed-items.txt`에 그 항목의 ID(`unresolved-…`)를 적었을 때. ID는 요약 파일에서 항목
+  바로 아래 주석에 있다
 
 표시 형식은 다음과 같다.
 
@@ -59,7 +74,8 @@ repository 후보는 당일 Claude Code/opencode context에 실제로 등장한 
 - prepare 실패: 모델을 호출하지 않고 기존 summary/state 유지
 - 미완료 구간에 섞인 형식 밖의 줄: 그 줄만 빼고 저장. 내용은 `logs/summary.log`에, 뺀 줄 수는 요약에 기록.
   들여쓴 줄은 `- [ ] 내용 — 프로젝트 — 우선순위` 형식이 맞을 때만 항목으로 받고, `* [ ]`나
-  체크박스 없는 목록은 뺀다. 줄 처음의 `- [` 항목이 형식에 맞지 않으면 그날 출력을 거부한다
+  체크박스 없는 목록은 뺀다. 새 `- [ ]` 항목은 우선순위 뒤에 붙은 설명만 떼고 받는다. 형식에 맞지 않는 줄이
+  `- [x]`처럼 `- [ ]`가 아닌 `- [`로 시작하면 그날 출력을 거부한다
 - 항목과 marker 사이에 설명 줄이 끼면 그 항목은 기존 항목을 다시 쓴 것으로 보고 빼고, 기존 항목을
   `[검증 필요]`로 남긴다
 - 출력 전체를 감싼 코드 펜스는 벗기고 저장. 날짜 제목이 미완료 구간 안에 있거나, 코드 펜스의 한쪽만 그
@@ -68,7 +84,8 @@ repository 후보는 당일 Claude Code/opencode context에 실제로 등장한 
   최근 1건을 `state/rejected-generated.md`에 보관
 
 한 실행의 상한은 open item 100개, item당 후속 commit 200개, 후보 5개, item context 4 KiB,
-전체 resolution context 32 KiB다. resolved record는 중복 방지를 위해 최근 200개까지 상태에
+전체 resolution context 32 KiB다. 후보는 전체가 16 KiB를 넘지 않는 만큼만 넣고, 모든 item의 기본
+정보를 먼저 넣는다. resolved record는 중복 방지를 위해 최근 200개까지 상태에
 보관하되 이후 open prompt에는 넣지 않는다. 이 context도 기존 전체 prompt 65,536-byte 상한에
 포함되고 실행당 Claude 호출 횟수는 여전히 최대 1회다.
 
@@ -106,6 +123,7 @@ resolved 표시만 신뢰하지 말고 Redmine 생성기의 최신 Git 대조를
 | `SESSION_SUMMARY_AUTH_BACKOFF_SECONDS` | `21600` |
 | `SESSION_SUMMARY_RESOLUTION_TRACKING` | `1` |
 | `SESSION_SUMMARY_RESOLUTION_TRACKER` | `session-summary/resolution-tracker.py` |
+| `SESSION_SUMMARY_ARCHIVE_COPY_DIR` | `/opt/sda/backup/session-summary` |
 | `REMOTE_HOSTS` | 없음(이 서버만) |
 
 ## 크론
@@ -129,9 +147,10 @@ session-summary/
 │   └── summary.log                # 실행 로그
 ├── state/                         # gitignored
 │   ├── claude-backoff             # quota/auth 다음 호출 허용 시각
+│   ├── closed-items.txt           # 손으로 닫은 항목의 ID (필요할 때 직접 만듦)
 │   ├── rejected-generated.md      # 검증에서 거부된 모델 출력 (최근 1건)
 │   └── unresolved-items.json      # stable ID, repo/baseline, resolution 상태
-└── archive/                       # git 추적
+└── archive/                       # gitignored, 로테이트 때 다른 디스크에 복사
     ├── summary-YYYY-MM-DD_YYYY-MM-DD.md  (주간 아카이브)
     └── .trash/                    # gitignored
 ```

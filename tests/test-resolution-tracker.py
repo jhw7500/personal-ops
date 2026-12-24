@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 
 import hashlib
+import importlib.util
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -667,7 +669,7 @@ class TrackerGitFixture:
         )
 
     def run_prepare(
-        self, *repos: Path, prepared_on: str = "2026-05-12"
+        self, *repos: Path, prepared_on: str = "2026-05-12", options: tuple[str, ...] = ()
     ) -> subprocess.CompletedProcess[str]:
         command = [
             "python3",
@@ -683,6 +685,7 @@ class TrackerGitFixture:
             str(self.manifest),
             "--context",
             str(self.context),
+            *options,
         ]
         for repo in repos:
             command.extend(("--repo", str(repo)))
@@ -1918,6 +1921,14 @@ class ResolutionTrackerReconcileTests(TrackerGitFixture, unittest.TestCase):
         )
         self.assertEqual(b"", self.context.read_bytes())
 
+        # An age limit does not remove the record of a finished item.
+        aged = self.run_prepare(
+            self.root / "gstApp", prepared_on="2026-05-20", options=("--max-age-days", "7")
+        )
+        self.assertEqual(0, aged.returncode, aged.stderr)
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        self.assertEqual([recovered], manifest["items"])
+
     def test_carryover_preserves_published_resolution_with_stale_open_state(self) -> None:
         item, fix = self.prepare_supported_candidate()
         self.summary.write_text(
@@ -2063,6 +2074,223 @@ class ResolutionTrackerReconcileTests(TrackerGitFixture, unittest.TestCase):
         recovered = json.loads(self.manifest.read_text(encoding="utf-8"))["items"][0]
         self.assertEqual(fix, recovered["resolution"]["commit"])
         self.assertNotEqual("f" * 40, recovered["resolution"]["commit"])
+
+
+class OpenItemLifetimeTests(unittest.TestCase):
+    """Old and hand-closed items leave the list, and a day adds few new ones."""
+
+    OLD_ID = "unresolved-0000000000aa"
+    RECENT_ID = "unresolved-0000000000bb"
+
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.root = Path(self.tempdir.name)
+        self.summary = self.root / "summary.md"
+        self.manifest = self.root / "manifest.json"
+        self.context = self.root / "context.txt"
+        self.closed = self.root / "closed-items.txt"
+        self.summary.write_text(
+            "# Claude 세션 요약\n\n"
+            "## 2026-05-05 (2026-05-04 ~ 2026-05-05)\n\n"
+            "### 미완료 항목\n"
+            "- [ ] 오래된 일 — unknown — 중\n"
+            f"<!-- unresolved-id:{self.OLD_ID} -->\n\n"
+            "## 2026-05-09 (2026-05-08 ~ 2026-05-09)\n\n"
+            "### 미완료 항목\n"
+            "- [ ] 오래된 일 — unknown — 중\n"
+            f"<!-- unresolved-id:{self.OLD_ID} -->\n"
+            "- [ ] 최근 일 — unknown — 중\n"
+            f"<!-- unresolved-id:{self.RECENT_ID} -->\n",
+            encoding="utf-8",
+        )
+
+    def run_tracker(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        result = subprocess.run(
+            ["python3", str(TRACKER), *arguments],
+            cwd=REPO_ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        return result
+
+    def prepared_ids(self, *options: str) -> list[str]:
+        self.run_tracker(
+            "prepare",
+            "--summary", str(self.summary),
+            "--state", str(self.root / "state.json"),
+            "--manifest", str(self.manifest),
+            "--context", str(self.context),
+            *options,
+        )
+        items = json.loads(self.manifest.read_text(encoding="utf-8"))["items"]
+        return [item["id"] for item in items]
+
+    def carried_text(self, *options: str) -> str:
+        output = self.root / "carryover.md"
+        self.run_tracker(
+            "carryover",
+            "--summary", str(self.summary),
+            "--state", str(self.root / "state.json"),
+            "--output", str(output),
+            *options,
+        )
+        return output.read_text(encoding="utf-8")
+
+    def test_item_stays_for_max_age_days_counted_from_its_first_day(self) -> None:
+        both = [self.OLD_ID, self.RECENT_ID]
+        age = ("--max-age-days", "7")
+        self.assertEqual(both, self.prepared_ids("--prepared-on", "2026-05-11", *age))
+        self.assertEqual(
+            [self.RECENT_ID], self.prepared_ids("--prepared-on", "2026-05-12", *age)
+        )
+        self.assertNotIn(self.OLD_ID, self.context.read_text(encoding="utf-8"))
+        self.assertEqual(both, self.prepared_ids("--prepared-on", "2026-05-12"))
+
+    def test_rotation_carries_only_items_within_max_age(self) -> None:
+        text = self.carried_text("--prepared-on", "2026-05-12", "--max-age-days", "7")
+        self.assertNotIn(self.OLD_ID, text)
+        self.assertIn(self.RECENT_ID, text)
+
+    def test_hand_closed_item_does_not_come_back_from_the_summary(self) -> None:
+        options = ("--prepared-on", "2026-05-09", "--closed-items", str(self.closed))
+        self.assertEqual([self.OLD_ID, self.RECENT_ID], self.prepared_ids(*options))
+        self.closed.write_text(f"메모\n{self.RECENT_ID} 끝냄\n", encoding="utf-8")
+        self.assertEqual([self.OLD_ID], self.prepared_ids(*options))
+        self.assertNotIn(self.RECENT_ID, self.carried_text(*options))
+
+    def test_resolved_record_is_kept_after_max_age(self) -> None:
+        self.prepared_ids("--prepared-on", "2026-05-10")
+        items = json.loads(self.manifest.read_text(encoding="utf-8"))["items"]
+        for item in items:
+            del item["candidates"]
+            item.update(
+                status="resolved",
+                resolution={"commit": "a" * 40, "resolved_on": "2026-05-10"},
+            )
+        (self.root / "state.json").write_text(
+            json.dumps({"schema": 1, "items": items[:1]}), encoding="utf-8"
+        )
+        with self.summary.open("a", encoding="utf-8") as summary:
+            summary.write(
+                "\n## 2026-05-10 (2026-05-09 ~ 2026-05-10)\n\n### 미완료 항목\n"
+                "- [x] 오래된 일 — unknown [resolved by aaaaaaa]\n"
+                f"<!-- unresolved-id:{self.OLD_ID} -->\n"
+            )
+        options = ("--prepared-on", "2026-05-20", "--max-age-days", "7")
+        self.assertEqual([self.OLD_ID], self.prepared_ids(*options))
+        self.assertIn("[resolved by aaaaaaa]", self.carried_text(*options))
+
+    def test_published_resolution_without_state_is_kept_after_max_age(self) -> None:
+        with self.summary.open("a", encoding="utf-8") as summary:
+            summary.write(
+                "\n## 2026-05-10 (2026-05-09 ~ 2026-05-10)\n\n### 미완료 항목\n"
+                "- [x] 오래된 일 — unknown [resolved by aaaaaaa]\n"
+                f"<!-- unresolved-id:{self.OLD_ID} -->\n"
+            )
+        options = ("--prepared-on", "2026-05-15", "--max-age-days", "7")
+        self.assertIn("[resolved by aaaaaaa]", self.carried_text(*options))
+        # prepare finds no commit for it, so it is an old open item again.
+        self.assertEqual([self.RECENT_ID], self.prepared_ids(*options))
+
+    def test_candidates_never_push_out_another_items_card(self) -> None:
+        spec = importlib.util.spec_from_file_location("resolution_tracker", TRACKER)
+        tracker = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = tracker
+        self.addCleanup(sys.modules.pop, spec.name)
+        spec.loader.exec_module(tracker)
+        candidate = {
+            "short": "abcdef1",
+            "subject": "fix",
+            "matched_tokens": ["bps"],
+            "path": "src/config.c",
+            "excerpt": "+" + "x" * 1500,
+        }
+        items = [
+            {
+                "id": f"unresolved-{index:012x}",
+                "text": f"일 {index:02d} " + "가" * 60,
+                "project": "gstApp",
+                "priority": "중",
+                "opened_on": "2026-05-09",
+                "status": "open",
+                "verification": "ready",
+                "candidates": [dict(candidate)],
+            }
+            for index in range(40)
+        ]
+
+        tracker.apply_context_limits(items)
+
+        context = tracker.render_context(items)
+        self.assertTrue(all(item["id"] in context for item in items))
+        self.assertLessEqual(len(context.encode("utf-8")), 16 * 1024)
+        kept = [bool(item["candidates"]) for item in items]
+        self.assertTrue(kept[0])
+        self.assertFalse(kept[-1])
+        self.assertEqual("git-unavailable", items[-1]["verification"])
+
+    def reconcile(self, new_lines: list[str]) -> tuple[list[str], str, str]:
+        """Publish a day with both prior items and new lines after them."""
+        self.prepared_ids("--prepared-on", "2026-05-10")
+        generated = self.root / "generated.md"
+        generated.write_text(
+            "---\n\n## 2026-05-10 (2026-05-09 ~ 2026-05-10)\n\n### 미완료 항목\n"
+            "- [ ] 오래된 일 — unknown — 중\n"
+            f"<!-- unresolved-id:{self.OLD_ID} -->\n"
+            "- [ ] 최근 일 — unknown — 중\n"
+            f"<!-- unresolved-id:{self.RECENT_ID} -->\n"
+            + "".join(f"{line}\n" for line in new_lines),
+            encoding="utf-8",
+        )
+        validated = self.root / "validated.md"
+        next_state = self.root / "next-state.json"
+
+        result = self.run_tracker(
+            "reconcile",
+            "--generated", str(generated),
+            "--manifest", str(self.manifest),
+            "--validated", str(validated),
+            "--next-state", str(next_state),
+        )
+
+        texts = [
+            item["text"]
+            for item in json.loads(next_state.read_text(encoding="utf-8"))["items"]
+        ]
+        self.assertEqual(["오래된 일", "최근 일"], texts[:2])
+        return texts[2:], validated.read_text(encoding="utf-8"), result.stderr
+
+    def test_a_day_adds_five_new_items_and_keeps_the_most_important(self) -> None:
+        priorities = ["낮", "중", "높", "중", "낮", "높", "중"]
+        texts, published, log = self.reconcile(
+            [
+                f"- [ ] 새 일 {index} — unknown — {priority}"
+                for index, priority in enumerate(priorities)
+            ]
+        )
+        expected = ["새 일 2", "새 일 5", "새 일 1", "새 일 3", "새 일 6"]
+        self.assertEqual(expected, texts)
+        self.assertEqual(7, published.count("<!-- unresolved-id:"))
+        self.assertIn("새 일 0", log)
+        self.assertIn("새 일 4", log)
+        self.assertNotIn("새 일 0", published)
+
+    def test_a_badly_formed_new_item_does_not_lose_the_day(self) -> None:
+        texts, published, log = self.reconcile(
+            [
+                "- [ ] 병합 승인 여부 — unknown — 높 (배포 뒤 다시 묻기로 함)",
+                "- [ ] 프로젝트와 우선순위가 없는 줄",
+                "- [ ] 정상인 일 — unknown — 중",
+            ]
+        )
+        self.assertEqual(["병합 승인 여부", "정상인 일"], texts)
+        self.assertIn("- [ ] 병합 승인 여부 — unknown — 높\n", published)
+        self.assertNotIn("우선순위가 없는 줄", published)
+        self.assertIn("형식에 맞지 않는 1줄 제외", published)
+        self.assertIn("프로젝트와 우선순위가 없는 줄", log)
 
 
 class ResolutionTrackerAcceptanceTests(TrackerGitFixture, unittest.TestCase):

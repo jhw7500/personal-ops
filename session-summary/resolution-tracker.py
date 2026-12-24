@@ -22,11 +22,14 @@ from typing import Any, Sequence
 
 SCHEMA = 1
 OPEN_LIMIT = 100
+NEW_OPEN_LIMIT = 5
 RESOLVED_LIMIT = 200
 GIT_TIMEOUT_SECONDS = 5
 GIT_OUTPUT_LIMIT = 1024 * 1024
 ITEM_CONTEXT_LIMIT = 4 * 1024
 TOTAL_CONTEXT_LIMIT = 32 * 1024
+# Candidates are added only while all cards together stay within this size.
+CANDIDATE_CONTEXT_LIMIT = 16 * 1024
 STATE_FIELDS = {
     "id",
     "text",
@@ -53,6 +56,10 @@ DATE_HEADING_RE = re.compile(r"^## (?P<date>\d{4}-\d{2}-\d{2})(?:\s|$)")
 OPEN_RE = re.compile(
     r"^- \[ \] (?P<text>.+?) — (?P<project>[^—]+?) — "
     r"(?P<priority>높|중|낮)(?: \[검증 필요\])?$"
+)
+# A new item is still usable when the model adds a note after the priority.
+OPEN_WITH_NOTE_RE = re.compile(
+    r"^- \[ \] (?P<text>.+?) — (?P<project>[^—]+?) — (?P<priority>높|중|낮)\s"
 )
 LIST_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s")
 MARKER_RE = re.compile(
@@ -843,29 +850,28 @@ def _render_item_card(item: dict[str, Any]) -> str:
 
 
 def apply_context_limits(items: list[dict[str, Any]]) -> None:
-    total_bytes = 0
-    for item in items:
-        if item["status"] != "open":
+    open_items = [item for item in items if item["status"] == "open"]
+    bare_sizes = []
+    for item in open_items:
+        bare = {**item, "candidates": [], "verification": "git-unavailable"}
+        bare_size = len(_render_item_card(bare).encode("utf-8")) + 2
+        if bare_size > ITEM_CONTEXT_LIMIT:
+            raise TrackerError(f"item context limit exceeded for {item['id']}")
+        bare_sizes.append(bare_size)
+    # Every item keeps its card. Candidates only use the room that is left.
+    total_bytes = sum(bare_sizes)
+    if total_bytes > TOTAL_CONTEXT_LIMIT:
+        raise TrackerError("total resolution context limit exceeded")
+    for item, bare_size in zip(open_items, bare_sizes):
+        if not item["candidates"]:
             continue
-        card = _render_item_card(item)
-        card_bytes = len(card.encode("utf-8"))
-        if card_bytes > ITEM_CONTEXT_LIMIT and item["candidates"]:
+        card_size = len(_render_item_card(item).encode("utf-8")) + 2
+        grown_total = total_bytes - bare_size + card_size
+        if card_size > ITEM_CONTEXT_LIMIT or grown_total > CANDIDATE_CONTEXT_LIMIT:
             item["candidates"] = []
             item["verification"] = "git-unavailable"
-            card = _render_item_card(item)
-            card_bytes = len(card.encode("utf-8"))
-        if card_bytes > ITEM_CONTEXT_LIMIT:
-            raise TrackerError(f"item context limit exceeded for {item['id']}")
-        separator_bytes = 2 if total_bytes else 0
-        if total_bytes + separator_bytes + card_bytes + 1 > TOTAL_CONTEXT_LIMIT:
-            if item["candidates"]:
-                item["candidates"] = []
-                item["verification"] = "git-unavailable"
-                card = _render_item_card(item)
-                card_bytes = len(card.encode("utf-8"))
-            if total_bytes + separator_bytes + card_bytes + 1 > TOTAL_CONTEXT_LIMIT:
-                raise TrackerError("total resolution context limit exceeded")
-        total_bytes += separator_bytes + card_bytes
+        else:
+            total_bytes = grown_total
 
 
 def render_context(items: list[dict[str, Any]]) -> str:
@@ -899,10 +905,45 @@ def _atomic_write(path: Path, content: bytes) -> None:
         raise
 
 
-def prepare(args: argparse.Namespace) -> None:
+def _prepared_on(args: argparse.Namespace) -> str:
     prepared_on = args.prepared_on or date.today().isoformat()
     if not _valid_iso_date(prepared_on):
         raise TrackerError("invalid prepared date")
+    return prepared_on
+
+
+def drop_finished_items(
+    items: list[dict[str, Any]], args: argparse.Namespace
+) -> list[dict[str, Any]]:
+    """Leave out open items that are too old or that the user closed by hand.
+
+    The summary files still hold these items, so filter what was recovered from
+    them. Removing an item from the state file alone brings it back. An item that
+    a summary already marks as resolved is a record, not an open item.
+    """
+    closed: set[str] = set()
+    if args.closed_items is not None and Path(args.closed_items).is_file():
+        for line in Path(args.closed_items).read_text(encoding="utf-8").splitlines():
+            closed.update(word for word in line.split() if ID_RE.fullmatch(word))
+    today = date.fromisoformat(_prepared_on(args))
+
+    def finished(item: dict[str, Any]) -> bool:
+        age_days = (today - date.fromisoformat(item["opened_on"])).days
+        return item["id"] in closed or (
+            args.max_age_days is not None and age_days >= args.max_age_days
+        )
+
+    return [
+        item
+        for item in items
+        if item["status"] != "open"
+        or _has_published_resolution(item)
+        or not finished(item)
+    ]
+
+
+def prepare(args: argparse.Namespace) -> None:
+    prepared_on = _prepared_on(args)
     summary_path = Path(args.summary)
     try:
         markdown = (
@@ -922,8 +963,11 @@ def prepare(args: argparse.Namespace) -> None:
     items = recover_items(
         summary_items, load_state(Path(args.state)), repositories
     )
+    items = drop_finished_items(items, args)
     attach_candidates(items, repositories)
     recover_published_resolutions(items)
+    # A published resolution that Git does not confirm is an open item again.
+    items = drop_finished_items(items, args)
     apply_context_limits(items)
     open_count = sum(item["status"] == "open" for item in items)
     if open_count > OPEN_LIMIT:
@@ -1044,6 +1088,7 @@ def carryover(args: argparse.Namespace) -> None:
     items = recover_items(
         parse_summary(markdown), load_state(Path(args.state)), []
     )
+    items = drop_finished_items(items, args)
     open_count = sum(
         item["status"] == "open" and not _has_published_resolution(item)
         for item in items
@@ -1387,8 +1432,9 @@ def reconcile(args: argparse.Namespace) -> None:
     repositories = _manifest_repositories(manifest)
     occurrence_counts: dict[tuple[str, str, str], int] = {}
     known_state_ids = {item["id"] for item in open_items + resolved_items}
+    new_items: list[tuple[dict[str, Any], str]] = []
     for line in unknown_entries:
-        open_match = OPEN_RE.match(line)
+        open_match = OPEN_RE.match(line) or OPEN_WITH_NOTE_RE.match(line)
         downgraded_match = NEW_RESOLVED_RE.match(line)
         if open_match is None and downgraded_match is None:
             misplaced_resolved = RESOLVED_RE.match(line)
@@ -1404,7 +1450,14 @@ def reconcile(args: argparse.Namespace) -> None:
                 ]
                 if len(matching_prior) == 1:
                     continue
-            raise TrackerError("unsupported new resolved or malformed open item")
+            if line.startswith("- [ ]"):
+                print(
+                    f"resolution tracker: dropped malformed new item: {line}",
+                    file=sys.stderr,
+                )
+                dropped_count += 1
+                continue
+            raise TrackerError("unsupported new resolved item")
         match = open_match or downgraded_match
         assert match is not None
         matching_prior_open = [
@@ -1431,7 +1484,17 @@ def reconcile(args: argparse.Namespace) -> None:
         if item["id"] in known_state_ids:
             continue
         known_state_ids.add(item["id"])
-        verification_suffix = " [검증 필요]" if downgraded_match else ""
+        new_items.append((item, " [검증 필요]" if downgraded_match else ""))
+
+    if len(new_items) > NEW_OPEN_LIMIT:
+        new_items.sort(key=lambda new: "높중낮".index(new[0]["priority"]))
+        for item, _ in new_items[NEW_OPEN_LIMIT:]:
+            print(
+                "resolution tracker: left out new item over the daily limit: "
+                f"{item['text']} — {item['project']} — {item['priority']}",
+                file=sys.stderr,
+            )
+    for item, verification_suffix in new_items[:NEW_OPEN_LIMIT]:
         canonical_lines.extend(
             (
                 f"- [ ] {item['text']} — {item['project']} — "
@@ -1482,7 +1545,6 @@ def build_parser() -> argparse.ArgumentParser:
     prepare_parser = subparsers.add_parser("prepare")
     prepare_parser.add_argument("--summary", required=True)
     prepare_parser.add_argument("--prior-summary")
-    prepare_parser.add_argument("--prepared-on")
     prepare_parser.add_argument("--state", required=True)
     prepare_parser.add_argument("--manifest", required=True)
     prepare_parser.add_argument("--context", required=True)
@@ -1493,6 +1555,10 @@ def build_parser() -> argparse.ArgumentParser:
     carryover_parser.add_argument("--state", required=True)
     carryover_parser.add_argument("--output", required=True)
     carryover_parser.set_defaults(handler=carryover)
+    for item_parser in (prepare_parser, carryover_parser):
+        item_parser.add_argument("--prepared-on")
+        item_parser.add_argument("--max-age-days", type=int)
+        item_parser.add_argument("--closed-items")
     reconcile_parser = subparsers.add_parser("reconcile")
     reconcile_parser.add_argument("--generated", required=True)
     reconcile_parser.add_argument("--manifest", required=True)
