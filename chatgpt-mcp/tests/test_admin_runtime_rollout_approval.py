@@ -24,6 +24,9 @@ class RuntimeRolloutHTTPTest(unittest.TestCase):
         shutil.copytree(source / "chatgpt-mcp", self.repo / "chatgpt-mcp",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         shutil.copytree(source / "work-dashboard", self.repo / "work-dashboard")
+        # The branch's own target differs per host. These tests pin wsl-pc1.
+        (self.repo / "chatgpt-mcp/rollout-target.json").write_text(
+            '{"version":1,"layout":"wsl-pc1"}\n')
         self.launched = []
         self.manager = RuntimeRolloutWeb(
             {"personal-ops": self.repo}, state_dir=self.base / "state",

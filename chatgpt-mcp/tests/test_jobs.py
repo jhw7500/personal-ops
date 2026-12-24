@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import replace
+import errno
 import json
 import os
 from pathlib import Path
@@ -108,6 +109,24 @@ class JobManagerTest(unittest.IsolatedAsyncioTestCase):
         after = {path.name: path.read_bytes() for path in self.manager.state_dir.iterdir()}
         self.assertEqual({name: after.get(name) for name in before}, before)
         self.assertEqual(len(after), len(before) + 2)
+
+    async def test_failed_terminal_save_still_frees_the_project(self):
+        save = self.manager._save
+
+        def full_disk(record):
+            if record["finished_at"] is not None:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            save(record)
+
+        with mock.patch.object(self.manager, "_save", full_disk):
+            record = await self.manager.start("alpha", request_id="full", argv=["true"])
+            with self.assertRaisesRegex(OSError, "No space left"):
+                await self.finish(record)
+        self.assertEqual((self.manager.tasks, self.manager.processes), ({}, {}))
+        self.assertFalse(self.manager.locks["alpha"].locked())
+
+        after = await self.manager.start("alpha", request_id="after", argv=["true"])
+        self.assertEqual((await self.finish(after))["state"], "succeeded")
 
     async def test_active_limit_still_applies_across_projects(self):
         with mock.patch("jobs.MAX_ACTIVE", 1):
