@@ -6,10 +6,10 @@ Claude CLI 인증 상태를 비생성 방식으로 확인하고, Codex CLI 워�
 
 | 파일 | 설명 |
 |------|------|
-| `claude-init.sh` | 크론에서 호출 — `claude auth status --json`으로 인증 상태만 확인(모델 API 호출 0회) |
+| `claude-init.sh` | `claude auth status --json`으로 인증 상태만 확인(모델 API 호출 0회) |
 | `claude-init-precise.sh <HH> [LEAD_MS]` | 정각에 정확히 fire (HH:00:00에서 LEAD_MS 앞당김). 현재 크론 주석처리됨 |
 | `claude-calibrate-lead.sh` | `claude` CLI의 첫 API I/O 지연을 측정. 결과 중앙값을 `init-precise.sh`의 LEAD_MS로 사용 |
-| `codex-init.sh` | 크론에서 호출 — `codex exec -C /home/jhw/ai/codex` 로 세션 시작 |
+| `codex-init.sh` | `codex exec -C /home/jhw/ai/codex` 로 세션 시작 |
 
 ## 로그
 
@@ -24,7 +24,7 @@ Claude CLI 인증 상태를 비생성 방식으로 확인하고, Codex CLI 워�
 제자리를 덮어써 inode와 권한을 유지하며, `flock`을 쥔 동안에만 수행해 append와 겹치지 않는다.
 상한은 `CLAUDE_INIT_LOG_MAX_LINES` / `CODEX_INIT_LOG_MAX_LINES`로 조정하고, 양의 정수가 아니면
 경고를 남기고 2000으로 폴백한다. `claude-init-precise.sh`는 자체 절삭을 하지 않지만 공유 로그에
-쓰므로 다음 `claude-init.sh` 실행(하루 2회) 때 같이 절삭된다.
+쓰므로 다음 `claude-init.sh` 실행 때 같이 절삭된다.
 
 ### codex 요약 기록
 
@@ -35,6 +35,8 @@ exit code만으로는 성공을 판정할 수 없으므로, 마지막 비어있�
 실패(rc≠0)와 모델 폴백 시에는 진단을 위해 출력 전문을 그대로 남긴다.
 
 ## 크론
+
+현재 crontab의 항목은 모두 주석으로 꺼 두었다. 다시 켜려면 아래처럼 등록한다.
 
 ```cron
 0 6  * * * /home/jhw/ai/opencode/projects/personal-ops/cli-init/claude-init.sh
