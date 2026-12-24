@@ -20,7 +20,6 @@ from workspace_control import WorkspaceControlError, activation_admission
 
 MAX_LOG_BYTES = 1024 * 1024
 MAX_READ_BYTES = 16384
-MAX_HISTORY = 1000
 MAX_ACTIVE = 4
 JOB_ID = re.compile(r"[a-f0-9]{32}\Z")
 REQUEST_ID = re.compile(r"[A-Za-z0-9_.:-]{1,80}\Z")
@@ -150,8 +149,6 @@ class JobManager:
                 if record.get("_workspace") is not None:
                     await asyncio.to_thread(self.policy.workspace_files.require_current, record["_workspace"])
                 return self._public(record)
-        if len(self.jobs) >= MAX_HISTORY:
-            raise ValueError("Job history capacity reached; host maintenance is required")
         if len(self.tasks) + self.preparing >= MAX_ACTIVE or self.locks[project].locked():
             raise ValueError("PROJECT_BUSY: wait for the current operation before starting another")
         # Own this project's mutation lane before preparing or launching a command.

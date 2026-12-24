@@ -81,6 +81,43 @@ class JobManagerTest(unittest.IsolatedAsyncioTestCase):
             await self.manager.start("alpha", request_id="same", argv=["true"])
         self.assertEqual((self.projects["alpha"] / "once.txt").read_text(), "x")
 
+    async def test_finished_history_never_blocks_new_work(self):
+        first = await self.manager.start("alpha", request_id="old", argv=["bash", "-c", "printf kept"])
+        await self.finish(first)
+        await self.manager.close()
+        template = json.loads((self.manager.state_dir / (first["job_id"] + ".json")).read_text())
+        for index in range(1000):
+            job_id = f"{index:032x}"
+            path = self.manager.state_dir / (job_id + ".json")
+            path.write_text(json.dumps({**template, "job_id": job_id, "request_id": f"past-{index}"}))
+            path.chmod(0o600)
+        before = {path.name: path.read_bytes() for path in self.manager.state_dir.iterdir()}
+        self.manager = JobManager(self.projects, self.policy, self.manager.state_dir)
+        self.assertEqual(len(self.manager.jobs), 1001)
+
+        record = await self.manager.start("alpha", request_id="new", argv=["true"])
+        self.assertEqual((await self.finish(record))["state"], "succeeded")
+
+        # Old requests are still answered from their records, not run again.
+        again = await self.manager.start("alpha", request_id="old", argv=["bash", "-c", "printf kept"])
+        self.assertEqual(again["job_id"], first["job_id"])
+        with self.assertRaisesRegex(ValueError, "different command"):
+            await self.manager.start("alpha", request_id="past-0", argv=["true"])
+        self.assertEqual(self.manager.read_log("alpha", first["job_id"])["text"], "kept")
+        self.assertEqual(self.manager.list("alpha", limit=1)["jobs"][0]["job_id"], record["job_id"])
+        after = {path.name: path.read_bytes() for path in self.manager.state_dir.iterdir()}
+        self.assertEqual({name: after.get(name) for name in before}, before)
+        self.assertEqual(len(after), len(before) + 2)
+
+    async def test_active_limit_still_applies_across_projects(self):
+        with mock.patch("jobs.MAX_ACTIVE", 1):
+            one = await self.manager.start("alpha", request_id="one", argv=["sleep", ".2"])
+            with self.assertRaisesRegex(ValueError, "PROJECT_BUSY"):
+                await self.manager.start("beta", request_id="two", argv=["true"])
+            await self.finish(one)
+            two = await self.manager.start("beta", request_id="two", argv=["true"])
+        self.assertEqual((await self.finish(two))["state"], "succeeded")
+
     async def test_project_lock_cross_project_access_and_parallel_jobs(self):
         one = await self.manager.start("alpha", request_id="one", argv=["sleep", ".2"])
         with self.assertRaisesRegex(ValueError, "PROJECT_BUSY"):
