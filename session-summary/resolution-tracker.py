@@ -1108,8 +1108,13 @@ def _daily_date(lines: list[str]) -> str:
     return dates[0]
 
 
-def _is_fence(line: str) -> bool:
-    return line.lstrip().startswith("```")
+def _fence(line: str) -> tuple[int, bool] | None:
+    """Return the length of a code fence line and whether it only can open a block."""
+    text = line.strip()
+    info = text.lstrip("`")
+    size = len(text) - len(info)
+    # A line with more backticks after the first run is inline code, not a fence.
+    return (size, bool(info)) if size >= 3 and "`" not in info else None
 
 
 def _strip_outer_fence(lines: list[str]) -> list[str]:
@@ -1117,14 +1122,27 @@ def _strip_outer_fence(lines: list[str]) -> list[str]:
     heading = next(
         index for index, line in enumerate(lines) if DATE_HEADING_RE.match(line)
     )
-    fences = [index for index, line in enumerate(lines) if _is_fence(line)]
-    before = [index for index in fences if index < heading]
-    after = [index for index in fences if index > heading]
+    before = [index for index in range(heading) if _fence(lines[index])]
     if len(before) % 2 == 0:
         return lines
-    outer = {before[-1]}
-    if len(after) % 2:
-        outer.add(after[-1])
+    outer_size = _fence(lines[before[-1]])[0]
+    inner_size = 0
+    ends = []
+    for index in range(heading + 1, len(lines)):
+        fence = _fence(lines[index])
+        if fence is None:
+            continue
+        size, opens = fence
+        if inner_size:
+            if not opens and size >= inner_size:
+                inner_size = 0
+        elif opens or size < outer_size:
+            inner_size = size
+        else:
+            ends.append(index)
+    if len(ends) > 1:
+        raise TrackerError("cannot tell where the outer code fence ends")
+    outer = {before[-1], *ends}
     return [line for index, line in enumerate(lines) if index not in outer]
 
 
@@ -1185,7 +1203,7 @@ def _generated_entries(
             # The model sometimes explains itself here. Losing that line is
             # better than losing the whole day, so report it and go on.
             drop(index + 1, line)
-            dropped_fences += _is_fence(line)
+            dropped_fences += _fence(line) is not None
             marker_match = MARKER_RE.match(line.strip())
             if (
                 marker_match
