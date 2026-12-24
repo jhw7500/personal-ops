@@ -5,11 +5,13 @@ import fcntl
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 MODULE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(MODULE_DIR))
@@ -18,6 +20,7 @@ from host_command_entry import (  # noqa: E402
     EntryError, F_GET_SEALS, F_SEAL_GROW, F_SEAL_SEAL, F_SEAL_SHRINK,
     F_SEAL_WRITE, open_verified_executable,
 )
+from host_runtime import SANITIZED_PATH  # noqa: E402
 
 
 def digest(path: Path) -> str:
@@ -139,6 +142,30 @@ class HostCommandEntryCliTests(unittest.TestCase):
             result.stdout,
             f"{self.project.resolve() / 'work'}|literal;argument|{self.base / 'actual-home'}|unset\n".encode(),
         )
+
+    @mock.patch.dict(os.environ, {"PATH": SANITIZED_PATH})  # what host_process.command_env() passes
+    def test_node_needs_env_to_run_a_script_that_starts_another_node(self):
+        node = shutil.which("node", path=SANITIZED_PATH)
+        if node is None:
+            self.skipTest("Node is not installed in the runner's PATH")
+        node = Path(node).resolve()
+        script = self.base / "parent.js"
+        script.write_text(
+            "#!/usr/bin/env node\n"
+            "const r = require('child_process').spawnSync(process.execPath, ['-p', '1 + 1']);\n"
+            "console.log(r.error ? r.error.code : 'child=' + String(r.stdout).trim());\n")
+        script.chmod(0o700)
+
+        # The entry runs a sealed copy, so Node looks for the script or for itself at a deleted path.
+        direct_script = self.run_entry(script)
+        self.assertNotEqual(direct_script.returncode, 0)
+        self.assertIn(b"/memfd:host-command (deleted)", direct_script.stderr)
+        direct_node = self.run_entry(node, args=(str(script),))
+        self.assertEqual((direct_node.returncode, direct_node.stdout), (0, b"ENOENT\n"))
+
+        through_env = self.run_entry(
+            Path("/usr/bin/env"), args=(f"PATH={node.parent}:{SANITIZED_PATH}", str(node), str(script)))
+        self.assertEqual((through_env.returncode, through_env.stdout), (0, b"child=2\n"), through_env.stderr)
 
     def test_cli_rejects_executable_under_project_root(self):
         inside = self.project / "tool"
