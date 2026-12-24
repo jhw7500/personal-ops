@@ -172,6 +172,34 @@ DB/Docker 제외, 외부 효과의 취소·롤백을 보장하지 않는다.
 취소는 `cancel_host_execution`으로 확인한다. 마스킹은 알려진 관리 토큰·키와 일부 토큰
 패턴에 대한 최선의 처리이며 모든 비밀을 탐지하는 보장이 아니다. 원시 로그는 소유자 전용이다.
 
+#### Node 스크립트는 `/usr/bin/env`로 실행한다
+
+`start_host_execution`의 실행기는 해시를 확인한 실행 파일의 사본을 메모리에서 실행한다.
+그래서 Node나 Node 스크립트를 `executable`에 직접 지정하면 Node가 자기 경로나 스크립트 경로를
+`/memfd:host-command (deleted)`로 읽는다.
+
+| `executable`에 지정한 것 | 결과 |
+|---|---|
+| Node 스크립트 | `/memfd:host-command (deleted)`를 찾지 못해 시작하지 못한다 |
+| Node | 스크립트는 돌지만, `node --test`처럼 자식 Node를 띄우면 `ENOENT`로 실패한다 |
+| `/usr/bin/env` | 스크립트와 자식 Node가 모두 돈다 |
+
+```json
+{
+  "executable": "/usr/bin/env",
+  "argv": [
+    "PATH=/opt/node-22/bin:/usr/local/bin:/usr/bin:/bin",
+    "/opt/node-22/bin/node",
+    "/home/user/tools/check.js"
+  ]
+}
+```
+
+- `/opt/node-22`와 스크립트 경로는 예시다. 호스트에 설치된 절대 경로로 바꾼다.
+- 실행기의 PATH는 `/usr/local/bin:/usr/bin:/bin`으로 고정돼 있다. `PATH=`를 빼면 스크립트가 이름으로 부르는
+  `node`는 시스템 Node가 된다. 그 버전이 낮으면 `node:fs` 같은 모듈을 찾지 못한다(12.22.9에서 확인).
+- 해시로 고정되는 파일은 `env`뿐이다. Node와 스크립트의 내용이 바뀌어도 실행 전에 알아내지 못한다.
+
 ### Schema014 작업을 채팅에서 승인
 
 2026-10-16 런타임 `0c5c451ed88e5661126d`에 운영 반영하고 서버 등록을 검증했다.
