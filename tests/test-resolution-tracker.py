@@ -1415,6 +1415,103 @@ class ResolutionTrackerReconcileTests(TrackerGitFixture, unittest.TestCase):
             ),
         )
 
+    def test_explanation_after_items_is_dropped_and_reported(self) -> None:
+        # Shape captured from haiku on 2026-12-24: one sentence after the last item.
+        item, _ = self.prepare_supported_candidate()
+        self.generated.write_text(
+            "---\n\n"
+            "## 2026-05-12 (2026-05-11 ~ 2026-05-12)\n\n"
+            "### 작업 내역\n"
+            "- **gstApp**: 설정 검증 수정\n\n"
+            "### 미완료 항목\n"
+            "- [ ] bps 배열 길이 불일치 — gstApp — 중\n"
+            f"<!-- unresolved-id:{item['id']} -->\n\n"
+            "해결 처리 없음: 후보 커밋이 항목의 요구를 다루지 않아 `[ ]`를 유지했습니다.\n\n"
+            "### 기술 메모\n"
+            "배열 길이는 실제 배열에서 파생한다.\n",
+            encoding="utf-8",
+        )
+
+        result = self.run_reconcile()
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(
+            "---\n\n"
+            "## 2026-05-12 (2026-05-11 ~ 2026-05-12)\n\n"
+            "### 작업 내역\n"
+            "- **gstApp**: 설정 검증 수정\n\n"
+            "### 미완료 항목\n"
+            "- [ ] bps 배열 길이 불일치 — gstApp — 중\n"
+            f"<!-- unresolved-id:{item['id']} -->\n\n"
+            "_(형식에 맞지 않는 1줄 제외, see logs/summary.log)_\n\n"
+            "### 기술 메모\n"
+            "배열 길이는 실제 배열에서 파생한다.\n",
+            self.validated.read_text(encoding="utf-8"),
+        )
+        self.assertIn("line 12", result.stderr)
+        self.assertIn("해결 처리 없음: 후보 커밋이", result.stderr)
+
+    def test_indented_items_are_kept_and_other_list_lines_are_dropped(self) -> None:
+        item, _ = self.prepare_supported_candidate()
+        long_note = "  - 근거 " + "가" * 400 + " 끝"
+        self.generated.write_text(
+            "---\n\n"
+            "## 2026-05-12 (2026-05-11 ~ 2026-05-12)\n\n"
+            "### 미완료 항목\n"
+            "  - [ ] bps 배열 길이 불일치 — gstApp — 중\n"
+            f"  <!-- unresolved-id:{item['id']} -->\n"
+            "  - [ ] 들여쓴 새 할 일 — gstApp — 높\n"
+            "  - [ ] 필드가 없는 세부 항목\n"
+            "* [ ] 별표로 쓴 할 일 — gstApp — 낮\n"
+            f"{long_note}\n",
+            encoding="utf-8",
+        )
+
+        result = self.run_reconcile()
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        state = json.loads(self.next_state.read_text(encoding="utf-8"))
+        self.assertEqual(
+            [
+                ("bps 배열 길이 불일치", "중", "open"),
+                ("들여쓴 새 할 일", "높", "open"),
+            ],
+            [
+                (record["text"], record["priority"], record["status"])
+                for record in state["items"]
+            ],
+        )
+        self.assertEqual(item["id"], state["items"][0]["id"])
+        validated = self.validated.read_text(encoding="utf-8")
+        self.assertNotIn("[검증 필요]", validated)
+        self.assertIn("_(형식에 맞지 않는 3줄 제외, see logs/summary.log)_", validated)
+        self.assertIn(long_note, result.stderr)
+
+    def test_text_between_item_and_marker_cannot_resolve_or_duplicate(self) -> None:
+        item, fix = self.prepare_supported_candidate()
+        self.generated.write_text(
+            "---\n\n"
+            "## 2026-05-12 (2026-05-11 ~ 2026-05-12)\n\n"
+            "### 미완료 항목\n"
+            f"- [x] bps 배열 길이 불일치 — gstApp [resolved by {fix[:7]}]\n"
+            "후보 커밋이 항목을 해결합니다.\n"
+            f"<!-- unresolved-id:{item['id']} -->\n",
+            encoding="utf-8",
+        )
+
+        result = self.run_reconcile()
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        state = json.loads(self.next_state.read_text(encoding="utf-8"))
+        self.assertEqual(
+            [(item["id"], "open")],
+            [(record["id"], record["status"]) for record in state["items"]],
+        )
+        self.assertIn(
+            "- [ ] bps 배열 길이 불일치 — gstApp — 중 [검증 필요]",
+            self.validated.read_text(encoding="utf-8"),
+        )
+
     def test_generated_date_must_match_manifest_prepared_on(self) -> None:
         item, _ = self.prepare_supported_candidate()
         manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
