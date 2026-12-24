@@ -918,7 +918,8 @@ def drop_finished_items(
     """Leave out open items that are too old or that the user closed by hand.
 
     The summary files still hold these items, so filter what was recovered from
-    them. Removing an item from the state file alone brings it back.
+    them. Removing an item from the state file alone brings it back. An item that
+    a summary already marks as resolved is a record, not an open item.
     """
     closed: set[str] = set()
     if args.closed_items is not None and Path(args.closed_items).is_file():
@@ -932,7 +933,13 @@ def drop_finished_items(
             args.max_age_days is not None and age_days >= args.max_age_days
         )
 
-    return [item for item in items if item["status"] != "open" or not finished(item)]
+    return [
+        item
+        for item in items
+        if item["status"] != "open"
+        or _has_published_resolution(item)
+        or not finished(item)
+    ]
 
 
 def prepare(args: argparse.Namespace) -> None:
@@ -959,6 +966,8 @@ def prepare(args: argparse.Namespace) -> None:
     items = drop_finished_items(items, args)
     attach_candidates(items, repositories)
     recover_published_resolutions(items)
+    # A published resolution that Git does not confirm is an open item again.
+    items = drop_finished_items(items, args)
     apply_context_limits(items)
     open_count = sum(item["status"] == "open" for item in items)
     if open_count > OPEN_LIMIT:

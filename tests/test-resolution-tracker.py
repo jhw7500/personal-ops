@@ -669,7 +669,7 @@ class TrackerGitFixture:
         )
 
     def run_prepare(
-        self, *repos: Path, prepared_on: str = "2026-05-12"
+        self, *repos: Path, prepared_on: str = "2026-05-12", options: tuple[str, ...] = ()
     ) -> subprocess.CompletedProcess[str]:
         command = [
             "python3",
@@ -685,6 +685,7 @@ class TrackerGitFixture:
             str(self.manifest),
             "--context",
             str(self.context),
+            *options,
         ]
         for repo in repos:
             command.extend(("--repo", str(repo)))
@@ -1920,6 +1921,14 @@ class ResolutionTrackerReconcileTests(TrackerGitFixture, unittest.TestCase):
         )
         self.assertEqual(b"", self.context.read_bytes())
 
+        # An age limit does not remove the record of a finished item.
+        aged = self.run_prepare(
+            self.root / "gstApp", prepared_on="2026-05-20", options=("--max-age-days", "7")
+        )
+        self.assertEqual(0, aged.returncode, aged.stderr)
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        self.assertEqual([recovered], manifest["items"])
+
     def test_carryover_preserves_published_resolution_with_stale_open_state(self) -> None:
         item, fix = self.prepare_supported_candidate()
         self.summary.write_text(
@@ -2173,6 +2182,18 @@ class OpenItemLifetimeTests(unittest.TestCase):
         options = ("--prepared-on", "2026-05-20", "--max-age-days", "7")
         self.assertEqual([self.OLD_ID], self.prepared_ids(*options))
         self.assertIn("[resolved by aaaaaaa]", self.carried_text(*options))
+
+    def test_published_resolution_without_state_is_kept_after_max_age(self) -> None:
+        with self.summary.open("a", encoding="utf-8") as summary:
+            summary.write(
+                "\n## 2026-05-10 (2026-05-09 ~ 2026-05-10)\n\n### 미완료 항목\n"
+                "- [x] 오래된 일 — unknown [resolved by aaaaaaa]\n"
+                f"<!-- unresolved-id:{self.OLD_ID} -->\n"
+            )
+        options = ("--prepared-on", "2026-05-15", "--max-age-days", "7")
+        self.assertIn("[resolved by aaaaaaa]", self.carried_text(*options))
+        # prepare finds no commit for it, so it is an old open item again.
+        self.assertEqual([self.RECENT_ID], self.prepared_ids(*options))
 
     def test_candidates_never_push_out_another_items_card(self) -> None:
         spec = importlib.util.spec_from_file_location("resolution_tracker", TRACKER)
