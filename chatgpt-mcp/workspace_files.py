@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import fnmatch
 import multiprocessing
 import os
@@ -14,8 +15,9 @@ import pathspec
 from workspace_paths import WorkspaceError, is_sensitive, open_directory, read_file, write_file
 
 
-MAX_FILES = 2000
+MAX_FILES = 5000
 MAX_RESULTS = 2000
+MAX_GLOB_ALTERNATIVES = 256
 MAX_FILE_BYTES = 1024 * 1024
 MAX_ANSWER_CHARS = 65536
 REGEX_START_TIMEOUT = 2.0
@@ -38,6 +40,27 @@ def _compile_regex(pattern):
         return re.compile(pattern)
     except re.error:
         raise WorkspaceError("WORKSPACE_PATTERN_INVALID") from None
+
+
+def _expand_glob(glob):
+    """Expand {a,b} and let "**/" match no directory, as the tool catalog promises."""
+    pending = [re.sub(r"(?:^|(?<=[/{,]))\*\*/", "{**/,}", glob)]
+    expanded = []
+    while pending:
+        pattern = pending.pop()
+        brace = re.search(r"\{([^{}]*)\}", pattern)
+        if brace is None:
+            expanded.append(pattern)
+        else:
+            pending.extend(pattern[:brace.start()] + option + pattern[brace.end():]
+                           for option in brace.group(1).split(","))
+        if len(expanded) + len(pending) > MAX_GLOB_ALTERNATIVES:
+            raise WorkspaceError("WORKSPACE_GLOB_INVALID")
+    return expanded
+
+
+def _matches(value, patterns):
+    return any(fnmatch.fnmatchcase(value, pattern) for pattern in patterns)
 
 
 def _regex_worker(connection, pattern):
@@ -225,19 +248,19 @@ class WorkspaceFiles:
 
     def _walk(self, snapshot, project, relative, *, recursive=True,
               include_directories=False):
+        """Return rows, the count of unreadable entries by code, and whether rows are partial."""
         root = Path(self.tools.projects[project])
         target = self._source(snapshot, project, relative, "list")
         root_fd = open_directory(target)
-        rows = []
+        rows, skipped, truncated = [], Counter(), False
+
+        def add(row):
+            if len(rows) >= MAX_FILES:
+                raise WorkspaceError("WORKSPACE_FILE_LIMIT")
+            rows.append(row)
 
         def visit(fd, prefix):
-            try:
-                entries = sorted(os.scandir(fd), key=lambda item: item.name)
-            except OSError:
-                raise WorkspaceError("WORKSPACE_SOURCE_UNAVAILABLE") from None
-            for entry in entries:
-                if len(rows) >= MAX_FILES:
-                    raise WorkspaceError("WORKSPACE_FILE_LIMIT")
+            for entry in sorted(os.scandir(fd), key=lambda item: item.name):
                 display = f"{prefix}/{entry.name}" if prefix else entry.name
                 full_relative = display if relative == "." else f"{relative}/{display}"
                 if is_sensitive(full_relative):
@@ -256,31 +279,42 @@ class WorkspaceFiles:
                     if self._registered(snapshot, project, full_relative):
                         continue
                 except OSError:
-                    raise WorkspaceError("WORKSPACE_SOURCE_UNAVAILABLE") from None
+                    skipped["WORKSPACE_SOURCE_UNAVAILABLE"] += 1
+                    continue
                 if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                    rows.append({"path": full_relative, "size": info.st_size,
-                                 "mode": stat.S_IMODE(info.st_mode), "type": "file"})
+                    add({"path": full_relative, "size": info.st_size,
+                         "mode": stat.S_IMODE(info.st_mode), "type": "file"})
                 elif stat.S_ISDIR(info.st_mode):
                     if include_directories:
-                        rows.append({"path": full_relative, "size": info.st_size,
-                                     "mode": stat.S_IMODE(info.st_mode),
-                                     "type": "directory"})
+                        add({"path": full_relative, "size": info.st_size,
+                             "mode": stat.S_IMODE(info.st_mode), "type": "directory"})
                     if not recursive:
                         continue
                     try:
                         child = os.open(entry.name, _DIRECTORY_FLAGS, dir_fd=fd)
+                        try:
+                            visit(child, display)
+                        finally:
+                            os.close(child)
                     except OSError:
-                        raise WorkspaceError("WORKSPACE_SOURCE_UNAVAILABLE") from None
-                    try:
-                        visit(child, display)
-                    finally:
-                        os.close(child)
+                        skipped["WORKSPACE_SOURCE_UNAVAILABLE"] += 1
 
         try:
             visit(root_fd, "")
+        except OSError:
+            raise WorkspaceError("WORKSPACE_SOURCE_UNAVAILABLE") from None
+        except WorkspaceError as exc:
+            if exc.code != "WORKSPACE_FILE_LIMIT":
+                raise
+            truncated = True
         finally:
             os.close(root_fd)
-        return rows
+        return rows, skipped, truncated
+
+    @staticmethod
+    def _tree(args):
+        value = args.get("relative_path", ".")
+        return "." if value == "" else value
 
     @staticmethod
     def _text(file):
@@ -291,10 +325,10 @@ class WorkspaceFiles:
 
     @staticmethod
     def _answer_limit(args):
-        value = args.get("max_answer_chars", MAX_ANSWER_CHARS)
-        if type(value) is not int or not 1 <= value <= MAX_ANSWER_CHARS:
+        value = args.get("max_answer_chars", -1)
+        if type(value) is not int or value != -1 and value < 1:
             raise WorkspaceError("WORKSPACE_ARGUMENTS_INVALID")
-        return value
+        return MAX_ANSWER_CHARS if value == -1 else min(value, MAX_ANSWER_CHARS)
 
     def _read(self, snapshot, project, args):
         relative = args.get("relative_path")
@@ -303,19 +337,23 @@ class WorkspaceFiles:
         text = self._text(file)
         lines = text.splitlines(keepends=True)
         start = args.get("start_line", 0)
-        end = args.get("end_line", len(lines) - 1)
-        if (type(start) is not int or type(end) is not int or start < 0 or end < start):
+        end = args.get("end_line")
+        if (type(start) is not int or start < 0
+                or end is not None and (type(end) is not int or end < start)):
             raise WorkspaceError("WORKSPACE_ARGUMENTS_INVALID")
-        selected = "".join(lines[start:end + 1])[:self._answer_limit(args)]
-        return {"status": "ok", "project": project, "path": relative, "content": selected,
+        selected = "".join(lines[start:None if end is None else end + 1])
+        limit = self._answer_limit(args)
+        return {"status": "ok", "project": project, "path": relative,
+                "content": selected[:limit], "truncated": len(selected) > limit,
                 "sha256": file.sha256, "size": file.size, "mode": file.mode}
 
     def _list(self, snapshot, project, args):
-        relative = args.get("relative_path", ".")
+        relative = self._tree(args)
         if type(args.get("recursive", False)) is not bool:
             raise WorkspaceError("WORKSPACE_ARGUMENTS_INVALID")
-        rows = self._walk(snapshot, project, relative, recursive=args.get("recursive", False),
-                          include_directories=True)
+        rows, skipped, truncated = self._walk(
+            snapshot, project, relative, recursive=args.get("recursive", False),
+            include_directories=True)
         budget = self._answer_limit(args)
         visible = []
         for row in rows:
@@ -325,17 +363,35 @@ class WorkspaceFiles:
             visible.append(row)
             budget -= cost
         return {"status": "ok", "project": project, "path": relative, "entries": visible,
-                "file_count": len(visible), "truncated": len(visible) < len(rows)}
+                "file_count": len(visible), "skipped": skipped,
+                "truncated": truncated or len(visible) < len(rows)}
 
     def _find(self, snapshot, project, args):
         mask = args.get("file_mask")
         if not isinstance(mask, str) or not 0 < len(mask) <= 256:
             raise WorkspaceError("WORKSPACE_ARGUMENTS_INVALID")
-        rows = self._walk(snapshot, project, args.get("relative_path", "."))
+        masks = _expand_glob(mask)
+        rows, skipped, truncated = self._walk(snapshot, project, self._tree(args))
+        # A mask that names directories describes the whole path, not the file name.
         matches = [row["path"] for row in rows
-                   if fnmatch.fnmatchcase(Path(row["path"]).name, mask)][:MAX_RESULTS]
-        return {"status": "ok", "project": project, "files": matches,
-                "match_count": len(matches), "truncated": False}
+                   if _matches(row["path"] if "/" in mask else Path(row["path"]).name, masks)]
+        return {"status": "ok", "project": project, "files": matches[:MAX_RESULTS],
+                "match_count": len(matches[:MAX_RESULTS]), "skipped": skipped,
+                "truncated": truncated or len(matches) > MAX_RESULTS}
+
+    def _search_paths(self, snapshot, project, relative):
+        """Return paths, skipped, truncated and whether relative named one file itself."""
+        if relative != ".":
+            try:
+                target = self._source(snapshot, project, relative, "read")
+                read_file(target.parent, target.name, max_bytes=MAX_FILE_BYTES)
+                return [relative], Counter(), False, True
+            except WorkspaceError as exc:
+                # A directory is no regular file, and ignore rules may differ for one.
+                if exc.code not in ("UNSAFE_FILE", "WORKSPACE_SOURCE_EXCLUDED"):
+                    raise
+        rows, skipped, truncated = self._walk(snapshot, project, relative)
+        return [row["path"] for row in rows], skipped, truncated, False
 
     def _search(self, snapshot, project, args):
         pattern = args.get("substring_pattern")
@@ -351,42 +407,44 @@ class WorkspaceFiles:
                 or not 0 <= before <= 20 or not 0 <= after <= 20
                 or type(code_only) is not bool):
             raise WorkspaceError("WORKSPACE_ARGUMENTS_INVALID")
+        include = _expand_glob(include) if include else None
+        exclude = _expand_glob(exclude) if exclude else None
         results = []
         budget = self._answer_limit(args)
-        truncated = False
         root = Path(self.tools.projects[project])
+        paths, skipped, partial, named = self._search_paths(snapshot, project, self._tree(args))
+        truncated = False
         with _RegexSession(expression.pattern) as regex:
-            for row in self._walk(snapshot, project, args.get("relative_path", ".")):
-                relative = row["path"]
+            for relative in paths:
                 if code_only and Path(relative).suffix.lower() not in _CODE_SUFFIXES:
                     continue
-                if include and not fnmatch.fnmatchcase(relative, include):
+                if include and not _matches(relative, include):
                     continue
-                if exclude and fnmatch.fnmatchcase(relative, exclude):
+                if exclude and _matches(relative, exclude):
                     continue
-                file = read_file(root, relative, max_bytes=MAX_FILE_BYTES)
-                text = self._text(file)
+                try:
+                    text = self._text(read_file(root, relative, max_bytes=MAX_FILE_BYTES))
+                except WorkspaceError as exc:
+                    if named:
+                        raise
+                    skipped[exc.code] += 1
+                    continue
                 lines = text.splitlines()
-                indices = regex.request("search", text)
-                if len(indices) > MAX_RESULTS:
-                    raise WorkspaceError("WORKSPACE_RESULT_LIMIT")
-                for index in indices:
+                for index in regex.request("search", text):
                     start, end = max(0, index - before), min(len(lines), index + after + 1)
                     context = "\n".join(lines[start:end])
-                    if budget <= 0:
+                    if budget <= 0 or len(results) >= MAX_RESULTS:
                         truncated = True
                         break
                     clipped = context[:budget]
-                    truncated = truncated or len(clipped) < len(context)
+                    truncated = len(clipped) < len(context)
                     results.append({"path": relative, "line": index + 1, "text": clipped})
                     budget -= len(clipped)
-                    if len(results) >= MAX_RESULTS:
-                        raise WorkspaceError("WORKSPACE_RESULT_LIMIT")
-                if budget <= 0:
-                    truncated = True
+                if truncated:
                     break
         return {"status": "ok", "project": project, "matches": results,
-                "match_count": len(results), "truncated": truncated}
+                "match_count": len(results), "skipped": skipped,
+                "truncated": truncated or partial}
 
     def _create(self, snapshot, project, args):
         relative = args.get("relative_path")

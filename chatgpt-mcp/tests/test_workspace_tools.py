@@ -307,6 +307,31 @@ class WorkspaceToolTests(unittest.TestCase):
                               request_id=request["request_id"], confirmation_token=token)
         self.assertTrue(replay["isError"])
 
+    def test_approval_is_not_offered_for_a_path_no_tool_could_use(self):
+        tools = self.tools()
+        self.project.joinpath("build/raw.log").write_text("ignored output")
+        self.project.joinpath("build/cache").mkdir()
+        self.project.joinpath("notes.txt").write_text("ordinary")
+        outside = self.root / "outside.txt"
+        outside.write_text("outside")
+        for relative in ("build/raw.log", "build/cache", "build/missing.log"):
+            for path in (relative, str(self.project / relative)):
+                with self.subTest(path=path):
+                    denied, payload = self.call(
+                        tools, "open_workspace_access_approval", path=path,
+                        operations=["read"], purpose="ignored output")
+                    self.assertTrue(denied["isError"])
+                    self.assertEqual(payload["code"], "WORKSPACE_ARTIFACT_REQUIRED")
+                    self.assertNotIn("_meta", denied)
+        # An ignored directory still qualifies while it holds a registered artifact.
+        for path in (self.result, self.result.parent, self.project / "build",
+                     self.project / "notes.txt", outside):
+            with self.subTest(path=path):
+                opened, payload = self.call(
+                    tools, "open_workspace_access_approval", path=str(path),
+                    operations=["read"], purpose="usable path")
+                self.assertFalse(opened["isError"], payload)
+
     def test_approval_schema_and_dispatch_default_to_thirty_days(self):
         tools = self.tools()
         spec = tools.specs["open_workspace_access_approval"]

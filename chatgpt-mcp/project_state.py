@@ -118,6 +118,7 @@ PROJECT_TOOLS = {
 }
 KNOWN_TOOLS = PROJECTLESS_TOOLS | PROJECT_TOOLS
 CALL_ID = re.compile(r"[A-Za-z0-9_.:-]{1,80}\Z")
+ACTIVITY_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,63}\Z")
 ASCII_IDENTIFIER = re.compile(r"[A-Za-z0-9_.:+/-]+\Z")
 SKILL_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}\Z")
 
@@ -758,7 +759,7 @@ class ProjectState:
         finally:
             temporary.unlink(missing_ok=True)
 
-    def record_activity(self, project_or_none, tool, phase, call_id):
+    def record_activity(self, project_or_none, tool, phase, call_id, code=None):
         if tool not in KNOWN_TOOLS:
             raise ValueError("Unknown tool cannot be recorded")
         if tool in PROJECTLESS_TOOLS:
@@ -772,6 +773,10 @@ class ProjectState:
             raise ValueError("Invalid activity call ID")
         event = {"project": project_or_none, "tool": tool, "phase": phase,
                  "call_id": call_id, "time": _now()}
+        if code is not None:
+            if phase != "failed" or not isinstance(code, str) or not ACTIVITY_CODE.fullmatch(code):
+                raise ValueError("Invalid activity code")
+            event["code"] = code
         data = (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
         with self._lock("activity", exclusive=True):
             if self.activity_path.exists() or self.activity_path.is_symlink():
@@ -821,7 +826,11 @@ class ProjectState:
                             and isinstance(event.get("call_id"), str)
                             and CALL_ID.fullmatch(event["call_id"])
                             and isinstance(event.get("time"), str)
-                            and set(event) == {"project", "tool", "phase", "call_id", "time"}):
+                            and set(event) - {"code"} == {
+                                "project", "tool", "phase", "call_id", "time"}
+                            and ("code" not in event or event["phase"] == "failed"
+                                 and isinstance(event["code"], str)
+                                 and ACTIVITY_CODE.fullmatch(event["code"]))):
                         events.append(event)
         return {"project": project, "events": list(reversed(events[-limit:]))}
 

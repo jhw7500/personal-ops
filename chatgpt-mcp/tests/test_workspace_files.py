@@ -250,6 +250,172 @@ class WorkspaceFilesTest(unittest.TestCase):
         self.assertFalse(listed["isError"])
         self.assertTrue(payload["truncated"])
 
+    def test_search_skips_files_it_cannot_read_and_reports_why(self):
+        (self.project / "code.py").write_text("needle\n")
+        (self.project / "image.png").write_bytes(b"\x89PNG\xff\xfe needle")
+        (self.project / "large.txt").write_text("needle\n" + "x" * 1048576)
+        locked = self.project / "locked.txt"
+        locked.write_text("needle\n")
+        locked.chmod(0)
+
+        result, payload = self.call("search_for_pattern", substring_pattern="needle")
+
+        self.assertFalse(result["isError"], payload)
+        self.assertEqual([row["path"] for row in payload["matches"]], ["code.py"])
+        self.assertEqual(payload["skipped"], {
+            "FILE_TOO_LARGE": 1, "UNSAFE_PATH": 1, "WORKSPACE_BINARY_FILE": 1,
+        })
+        self.assertFalse(payload["truncated"])
+
+    def test_unreadable_directory_does_not_fail_tree_operations(self):
+        (self.project / "code.py").write_text("needle\n")
+        locked = self.project / "locked"
+        locked.mkdir()
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+
+        for name, arguments, key in (
+            ("list_dir", {"relative_path": ".", "recursive": True}, "entries"),
+            ("find_file", {"relative_path": ".", "file_mask": "*.py"}, "files"),
+            ("search_for_pattern", {"substring_pattern": "needle"}, "matches"),
+        ):
+            with self.subTest(tool=name):
+                result, payload = self.call(name, **arguments)
+                self.assertFalse(result["isError"], payload)
+                self.assertIn("code.py", json.dumps(payload[key]))
+                self.assertEqual(payload["skipped"], {"WORKSPACE_SOURCE_UNAVAILABLE": 1})
+        denied, _ = self.call("list_dir", relative_path="locked", recursive=False)
+        self.assertTrue(denied["isError"])
+
+    def test_file_limit_returns_the_partial_result_marked_truncated(self):
+        for index in range(5):
+            (self.project / f"file{index}.py").write_text("needle\n")
+        calls = (
+            ("list_dir", {"relative_path": ".", "recursive": True}, "entries"),
+            ("find_file", {"relative_path": ".", "file_mask": "*.py"}, "files"),
+            ("search_for_pattern", {"substring_pattern": "needle"}, "matches"),
+        )
+        for limit, expected, truncated in ((3, 3, True), (5, 5, False)):
+            for name, arguments, key in calls:
+                with self.subTest(tool=name, limit=limit), \
+                        patch("workspace_files.MAX_FILES", limit):
+                    result, payload = self.call(name, **arguments)
+                    self.assertFalse(result["isError"], payload)
+                    self.assertEqual(len(payload[key]), expected)
+                    self.assertIs(payload["truncated"], truncated)
+
+    def test_result_limit_returns_the_partial_result_marked_truncated(self):
+        (self.project / "a.py").write_text("needle\n" * 5)
+        (self.project / "b.py").write_text("needle\n")
+        for limit, expected, truncated in ((3, 3, True), (6, 6, False)):
+            with self.subTest(limit=limit), patch("workspace_files.MAX_RESULTS", limit):
+                result, payload = self.call("search_for_pattern", substring_pattern="needle")
+                self.assertFalse(result["isError"], payload)
+                self.assertEqual(payload["match_count"], expected)
+                self.assertIs(payload["truncated"], truncated)
+        with patch("workspace_files.MAX_RESULTS", 1):
+            _, payload = self.call("find_file", relative_path=".", file_mask="*.py")
+        self.assertEqual((payload["files"], payload["truncated"]), (["a.py"], True))
+
+    def test_unlimited_answer_and_open_end_line_are_accepted(self):
+        (self.project / "source.txt").write_text("one\ntwo\n")
+        (self.project / "empty.txt").write_text("")
+        for limit in (-1, 65536, 1000000):
+            with self.subTest(limit=limit):
+                result, payload = self.call(
+                    "read_file", relative_path="source.txt", start_line=0,
+                    end_line=None, max_answer_chars=limit,
+                )
+                self.assertFalse(result["isError"], payload)
+                self.assertEqual((payload["content"], payload["truncated"]), ("one\ntwo\n", False))
+        result, payload = self.call("read_file", relative_path="empty.txt")
+        self.assertFalse(result["isError"], payload)
+        self.assertEqual(payload["content"], "")
+        for arguments in ({"max_answer_chars": 0}, {"max_answer_chars": -2},
+                          {"max_answer_chars": True}, {"start_line": 2, "end_line": 1},
+                          {"start_line": -1}, {"end_line": -1}):
+            with self.subTest(arguments=arguments):
+                denied, payload = self.call("read_file", relative_path="source.txt", **arguments)
+                self.assertTrue(denied["isError"])
+                self.assertEqual(payload["code"], "WORKSPACE_ARGUMENTS_INVALID")
+
+    def test_read_reports_a_shortened_answer(self):
+        (self.project / "long.txt").write_text("x" * 65537)
+        _, payload = self.call("read_file", relative_path="long.txt", max_answer_chars=-1)
+        self.assertEqual((len(payload["content"]), payload["truncated"]), (65536, True))
+
+    def test_search_accepts_one_file_and_keeps_its_denials(self):
+        # "!*/" re-includes directories only, so a file must be judged as a file.
+        (self.project / ".gitignore").write_text("ignored.txt\n*.key\n!*/\n")
+        (self.project / "ignored.txt").write_text("needle hidden\n")
+        (self.project / "secret.key").write_text("needle key\n")
+        (self.project / "kept.key").mkdir()
+        (self.project / "kept.key/notes.txt").write_text("needle kept\n")
+        (self.project / "src").mkdir()
+        (self.project / "src/one.txt").write_text("needle one\n")
+        (self.project / "src/two.txt").write_text("needle two\n")
+        (self.project / "src/image.png").write_bytes(b"\xff\xfe needle")
+        (self.project / "link.txt").symlink_to(self.project / "src/one.txt")
+
+        result, payload = self.call(
+            "search_for_pattern", substring_pattern="needle", relative_path="src/one.txt")
+        self.assertFalse(result["isError"], payload)
+        self.assertEqual([row["path"] for row in payload["matches"]], ["src/one.txt"])
+        result, payload = self.call(
+            "search_for_pattern", substring_pattern="needle", relative_path="kept.key")
+        self.assertFalse(result["isError"], payload)
+        self.assertEqual([row["path"] for row in payload["matches"]], ["kept.key/notes.txt"])
+        for relative, code in (("ignored.txt", "UNSAFE_PATH"),
+                               ("secret.key", "UNSAFE_PATH"),
+                               (".env", "SENSITIVE_PATH"),
+                               ("protected/hidden.txt", "PROTECTED_PATH"),
+                               ("missing.txt", "FILE_NOT_FOUND"),
+                               ("link.txt", "UNSAFE_PATH"),
+                               ("src/image.png", "WORKSPACE_BINARY_FILE")):
+            with self.subTest(relative=relative):
+                denied, payload = self.call(
+                    "search_for_pattern", substring_pattern="needle", relative_path=relative)
+                self.assertTrue(denied["isError"], payload)
+                self.assertEqual(payload["code"], code)
+                self.assertNotIn("needle", json.dumps(denied))
+
+    def test_globs_expand_braces_and_zero_directories(self):
+        (self.project / "src/deep").mkdir(parents=True)
+        for relative in ("root.py", "src/a.py", "src/b.js", "src/deep/c.ts", "src/d.md"):
+            (self.project / relative).write_text("needle\n")
+        for include, exclude, expected in (
+            ("*.{py,js}", "", ["root.py", "src/a.py", "src/b.js"]),
+            ("**/*.py", "", ["root.py", "src/a.py"]),
+            ("src/**/*.{js,ts}", "", ["src/b.js", "src/deep/c.ts"]),
+            ("{root,src/**/a}.py", "", ["root.py", "src/a.py"]),
+            ("", "**/*.{py,md}", ["src/b.js", "src/deep/c.ts"]),
+            ("*.py", "", ["root.py", "src/a.py"]),
+        ):
+            with self.subTest(include=include, exclude=exclude):
+                result, payload = self.call(
+                    "search_for_pattern", substring_pattern="needle", relative_path="",
+                    paths_include_glob=include, paths_exclude_glob=exclude)
+                self.assertFalse(result["isError"], payload)
+                self.assertEqual([row["path"] for row in payload["matches"]], expected)
+        for mask, expected in (("*.{py,js}", ["root.py", "src/a.py", "src/b.js"]),
+                               ("**/*.py", ["root.py", "src/a.py"]),
+                               ("src/*.js", ["src/b.js"]), ("a.py", ["src/a.py"])):
+            with self.subTest(mask=mask):
+                result, payload = self.call("find_file", relative_path=".", file_mask=mask)
+                self.assertFalse(result["isError"], payload)
+                self.assertEqual(payload["files"], expected)
+
+    def test_glob_expansion_is_bounded(self):
+        (self.project / "a.py").write_text("needle\n")
+        started = time.monotonic()
+        for glob in ("{a,b}" * 40, "{" + ",".join("a" * 300) + "}", "**/" * 40 + "a.py"):
+            with self.subTest(glob=glob[:12]):
+                denied, payload = self.call(
+                    "search_for_pattern", substring_pattern="needle", paths_include_glob=glob)
+                self.assertTrue(denied["isError"])
+                self.assertEqual(payload["code"], "WORKSPACE_GLOB_INVALID")
+        self.assertLess(time.monotonic() - started, 3.0)
+
     def test_adversarial_regex_search_and_replace_are_time_bounded(self):
         target = self.project / "adversarial.txt"
         target.write_text("a" * 200000 + "!\n")
