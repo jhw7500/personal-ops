@@ -145,10 +145,14 @@ class HostCommandEntryCliTests(unittest.TestCase):
 
     @mock.patch.dict(os.environ, {"PATH": SANITIZED_PATH})  # what host_process.command_env() passes
     def test_node_needs_env_to_run_a_script_that_starts_another_node(self):
-        node = shutil.which("node", path=SANITIZED_PATH)
-        if node is None:
+        installed = shutil.which("node", path=SANITIZED_PATH)
+        if installed is None:
             self.skipTest("Node is not installed in the runner's PATH")
-        node = Path(node).resolve()
+        # The entry refuses a file that others may write, like the Node on GitHub-hosted runners.
+        node = self.base / "bin" / "node"
+        node.parent.mkdir()
+        shutil.copyfile(installed, node)
+        node.chmod(0o700)
         script = self.base / "parent.js"
         script.write_text(
             "#!/usr/bin/env node\n"
