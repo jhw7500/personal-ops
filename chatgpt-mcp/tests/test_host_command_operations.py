@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -137,6 +138,11 @@ class HostCommandOperationsTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(100):
             state = self.ops.get("tossApp", op_id)
             if state["state"] in ("succeeded", "failed", "outcome_unknown", "cancelled"):
+                # The worker saves this state before it releases its workspace lane.
+                # Let it finish, or it writes into the fixture while cleanup removes it.
+                worker = self.ops._workers.get(op_id)
+                if worker is not None:
+                    await asyncio.to_thread(worker[0].join, 5)
                 return state
             await asyncio.sleep(0.02)
         self.fail("worker never reached terminal state")
@@ -593,6 +599,19 @@ class HostCommandOperationsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(done["state"], "outcome_unknown")
         self.assertEqual(done["code"], "HOST_COMMAND_CANCELLED")
         self.assertEqual(self.runner.calls, 1)
+
+    async def test_terminal_waits_until_the_worker_released_its_lane(self):
+        import host_command_operations
+
+        release = host_command_operations.complete_host_operation
+        p = self.plan()
+        self.approve(p)
+        with mock.patch.object(
+                host_command_operations, "complete_host_operation",
+                side_effect=lambda *a, **k: (time.sleep(0.2), release(*a, **k))):
+            await self.ops.execute("tossApp", p["operation_id"])
+            await self.terminal(p["operation_id"])
+            self.assertFalse(self.ops._workers)
 
     def test_private_state_only_owner_accessible(self):
         p = self.plan()

@@ -1,0 +1,34 @@
+# GitHub Actions에서 실행하지 않는 테스트 파일. run-ci.sh가 읽는다.
+# 여기 있는 파일은 서버에 MCP를 설치할 때 rollout-host-runtime.py가 실행한다.
+
+# Python 패키지 mcp가 필요하다. Ubuntu 24.04의 apt에는 이 패키지가 없다.
+test_agent_host_broker.py
+test_agent_runtime_registration.py
+test_catalog_refresh_router.py
+test_chat_host_access_router.py
+test_development_approval_router.py
+test_extended_chat_approval_router.py
+test_git_commit_access_backend_router.py
+test_git_commit_access_router.py
+test_host_command_chat_router.py
+test_host_registered_router.py
+test_host_runtime_router.py
+test_host_schema_router.py
+test_mcp.py
+test_operation_approval_cancellation.py
+test_router.py
+test_runtime_rollout_chat_router.py
+test_runtime_rollout_router.py
+test_schema014_chat_router.py
+test_server_shutdown.py
+test_test_plan_chat_router.py
+test_workspace_router.py
+
+# 로그인 세션의 D-Bus 소켓(/run/user/<uid>/bus)이 필요하다.
+test_agent_probe_environment.py
+
+# unittest 테스트가 없다. Playwright가 있는 Python으로 직접 실행하는 스크립트다.
+test_git_commit_access_browser.py
+test_runtime_rollout_chat_ui.py
+test_runtime_rollout_ui.py
+test_workspace_approval_browser.py
