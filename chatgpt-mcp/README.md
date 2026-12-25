@@ -1497,8 +1497,9 @@ OpenAI API는 호출하지 않는다.
 
 `deploy/**` 브랜치의 PR과 push에서는 GitHub Actions(`.github/workflows/mcp-tests.yml`)가
 `tests/run-ci.sh`와 Node 화면 테스트를 실행한다. MCP 서버를 띄우는 테스트처럼 러너에서 돌 수 없는
-파일은 `tests/ci-excluded.txt`에 이유와 함께 적는다. 이 파일들은 PR에서 확인되지 않고 런타임을 설치할 때
-실행된다. 목록에 없는 `test_*.py`는 새로 추가한 것도 자동으로 실행된다.
+파일은 `tests/ci-excluded.txt`에 이유와 함께 적는다. 이 파일들은 PR에서 확인되지 않는다.
+`rollout-host-runtime.py`로 설치할 때 실행되고, `install-runtime.py`만 쓰면 실행되지 않는다.
+목록에 없는 `test_*.py`는 새로 추가한 것도 자동으로 실행된다.
 
 이미 호스트에 설치된 Playwright와 Chromium으로 UI를 검증한다.
 
