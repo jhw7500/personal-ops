@@ -1,0 +1,40 @@
+name: MCP Tests
+
+on:
+  push:
+    branches: ['deploy/**']
+  pull_request:
+    branches: ['deploy/**']
+
+permissions:
+  contents: read
+
+jobs:
+  mcp-tests:
+    name: MCP Tests
+    # ubuntu-latest 는 가리키는 버전이 바뀌므로 버전을 고정한다.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap python3-jsonschema python3-pathspec
+
+      # 격리 실행 테스트의 bwrap 은 일반 사용자의 user namespace 가 필요하다.
+      - name: Allow bwrap to create user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Python tests
+        run: bash chatgpt-mcp/tests/run-ci.sh
+
+      - name: Approval UI tests
+        if: ${{ !cancelled() }}
+        working-directory: chatgpt-mcp
+        run: node --test tests/*.mjs
