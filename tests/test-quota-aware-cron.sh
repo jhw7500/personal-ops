@@ -183,6 +183,8 @@ run_session_summary() {
         OPENCODE_DB="${runtime_case}/opencode.db" \
         INCLUDE_CC="${TEST_INCLUDE_CC:-0}" \
         CC_PROJECTS_DIR="${runtime_case}/cc-projects" \
+        INCLUDE_CODEX="${TEST_INCLUDE_CODEX:-0}" \
+        CODEX_SESSIONS_DIR="${runtime_case}/codex-sessions" \
         INCLUDE_COMMITS="${TEST_INCLUDE_COMMITS:-0}"
 }
 
@@ -622,6 +624,105 @@ PY
     done
     assert_contains "$calls" 'D에 없는 새 미완료 항목' || return 1
     assert_contains "$calls" '최대 5건'
+}
+
+# write_codex_sessions <dir>: 실제 기록 구조를 본뜬 Codex 대화를 만든다.
+write_codex_sessions() {
+    python3 - "$1" "$(date -d '2 days ago' +%Y-%m-%d)" "$(date -d yesterday +%Y-%m-%d)" "$(date +%Y-%m-%d)" <<'PY'
+import json, sys
+from pathlib import Path
+root, before, day, today = Path(sys.argv[1]), *sys.argv[2:]
+
+def write(folder, sid, source, originator, *messages):
+    head = {"id": sid, "cwd": "/work/demo", "source": source, "originator": originator}
+    lines = [{"timestamp": f"{before}T00:00:00+09:00", "type": "session_meta", "payload": head}]
+    for role, when, *texts in messages:
+        kind = "output_text" if role == "assistant" else "input_text"
+        lines.append({"timestamp": when, "type": "response_item", "payload": {
+            "type": "message", "role": role, "content": [{"type": kind, "text": text} for text in texts]}})
+        lines.append({"timestamp": when, "type": "event_msg", "payload": {"type": "token_count"}})
+    path = root / folder.replace("-", "/") / f"rollout-{folder}-{sid}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+injected = ("# AGENTS.md instructions\n\nINJECTED-RULES", "<environment_context>INJECTED-ENV</environment_context>")
+# 그저께 시작해 어제 이어 쓴 대화. 어제 메시지만 요약에 들어가야 한다.
+write(before, "aaaaaaaa-1", "vscode", "codex-tui",
+      ("user", f"{before}T10:00:00+09:00", "OLD-DAY-PROMPT"),
+      ("assistant", f"{before}T10:10:00+09:00", "OLD-DAY-REPLY"),
+      ("developer", f"{day}T09:00:00+09:00", "DEVELOPER-TEXT"),
+      ("assistant", f"{day}T00:05:00+09:00", "EARLY-REPLY"),
+      ("user", f"{day}T09:00:00+09:00", *injected),
+      ("user", f"{day}T09:01:00+09:00", "진행"),
+      ("assistant", f"{day}T09:05:00+09:00", "MIDDLE-REPLY"),
+      ("assistant", f"{day}T09:30:00+09:00", "HEAD-CUT" + "가" * 400 + "\n시험이 남았습니다 FIRST-LAST"),
+      ("assistant", f"{today}T00:10:00+09:00", "NEXT-DAY-REPLY"))
+# 같은 폴더에서 같은 말로 이어 쓴 다른 대화. 하나로 묶으면 한쪽 상태가 사라진다.
+write(day, "bbbbbbbb-2", "cli", "codex-tui",
+      ("user", f"{day}T11:00:00+09:00", "진행"),
+      ("assistant", f"{day}T11:30:00+09:00", "검토가 남았습니다 SECOND-LAST"))
+# 자정 전에 시킨 일을 자정 뒤에 끝낸 대화. 이 날 새로 보낸 메시지가 없다.
+write(before, "ffffffff-5", "vscode", "codex-tui",
+      ("user", f"{before}T23:59:00+09:00", "OLD-DAY-PROMPT"),
+      ("assistant", f"{day}T00:05:00+09:00", "배포가 남았습니다 OVERNIGHT-LAST"))
+# 사용자가 직접 열지 않은 대화.
+for number, (source, originator) in enumerate((
+        ({"subagent": {"thread_spawn": {}}}, "codex-tui"), ("exec", "codex_exec"), ("vscode", "Claude Code"))):
+    write(day, f"cccccccc-{number}", source, originator,
+          ("user", f"{day}T12:00:00+09:00", "AUTOMATIC-PROMPT"),
+          ("assistant", f"{day}T12:10:00+09:00", "AUTOMATIC-REPLY"))
+# 앱이 미리 연 빈 대화와 첫 줄이 깨진 파일.
+write(day, "dddddddd-3", "vscode", "codex-tui", ("user", f"{day}T13:00:00+09:00", *injected))
+(root / day.replace("-", "/") / "rollout-broken.jsonl").write_text("")
+PY
+}
+
+test_summary_input_has_direct_codex_conversations() {
+    local case_dir calls unwanted
+    case_dir=$(new_case)
+    write_codex_sessions "${case_dir}/codex-sessions" || return 1
+
+    TEST_INCLUDE_CODEX=1 run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+
+    calls="${case_dir}/calls"
+    assert_equals 1 "$(call_count "$calls")" "codex input calls" || return 1
+    assert_equals 1 "$(grep -cP '\t/work/demo\tcodex\tx1\taaaaaaaa\t진행\t.*시험이 남았습니다 FIRST-LAST$' "$calls")" \
+        "row of the continued conversation" || return 1
+    assert_equals 1 "$(grep -cP '\t/work/demo\tcodex\tx1\tbbbbbbbb\t진행\t검토가 남았습니다 SECOND-LAST$' "$calls")" \
+        "row of the other conversation" || return 1
+    assert_equals 1 "$(grep -cP '\tcodex\tx1\tffffffff\t\(이 날 새 요청 없음\)\t배포가 남았습니다 OVERNIGHT-LAST$' "$calls")" \
+        "row of the conversation finished after midnight" || return 1
+    assert_equals 3 "$(grep -cP '\tcodex\tx' "$calls")" "codex rows" || return 1
+    for unwanted in OLD-DAY-PROMPT OLD-DAY-REPLY DEVELOPER-TEXT INJECTED-RULES INJECTED-ENV EARLY-REPLY MIDDLE-REPLY \
+        HEAD-CUT NEXT-DAY-REPLY AUTOMATIC-PROMPT AUTOMATIC-REPLY; do
+        assert_not_contains "$calls" "$unwanted" || return 1
+    done
+    assert_contains "${case_dir}/module/logs/summary.log" 'Codex 대화 추출: 3건'
+}
+
+test_summary_keeps_claude_code_and_codex_apart() {
+    local case_dir calls
+    case_dir=$(new_case)
+    write_codex_sessions "${case_dir}/codex-sessions" || return 1
+    mkdir -p "${case_dir}/cc-projects/work"
+    python3 - "${case_dir}/cc-projects/work/one.jsonl" "$(date -d yesterday +%Y-%m-%d)" <<'PY' || return 1
+import json, sys
+path, day = sys.argv[1:]
+with open(path, "w") as f:
+    for kind, minute, text in (("user", "00", "진행"), ("assistant", "10", "CLAUDE-LAST")):
+        f.write(json.dumps({"type": kind, "timestamp": f"{day}T14:{minute}:00+09:00", "sessionId": "eeeeeeee-4",
+                            "cwd": "/work/demo", "message": {"content": [{"type": "text", "text": text}]}}) + "\n")
+PY
+
+    TEST_INCLUDE_CC=1 TEST_INCLUDE_CODEX=1 run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+    calls="${case_dir}/calls"
+    assert_equals 1 "$(grep -cP '\tcc\tx1\teeeeeeee\t진행\tCLAUDE-LAST$' "$calls")" "claude code row" || return 1
+    assert_equals 3 "$(grep -cP '\tcodex\tx1\t' "$calls")" "codex rows beside claude code" || return 1
+
+    rm -f -- "$calls"
+    TEST_INCLUDE_CC=1 run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
+    assert_contains "$calls" 'CLAUDE-LAST' || return 1
+    assert_equals 0 "$(grep -cP '\tcodex\tx' "$calls")" "codex rows when turned off"
 }
 
 test_summary_and_rotate_drop_old_and_closed_items() {
@@ -1146,6 +1247,8 @@ run_test test_summary_recovers_open_item_from_latest_archive_after_rotate
 run_test test_summary_rejects_invalid_tracking_config_before_rotate
 run_test test_summary_selects_prior_archive_by_period_not_mtime
 run_test test_summary_input_has_last_replies_and_no_internal_sessions
+run_test test_summary_input_has_direct_codex_conversations
+run_test test_summary_keeps_claude_code_and_codex_apart
 run_test test_summary_shortens_sessions_before_the_input_limit
 run_test test_summary_keeps_sessions_after_a_broken_character
 run_test test_summary_and_rotate_drop_old_and_closed_items

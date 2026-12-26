@@ -1,16 +1,19 @@
 # session-summary
 
-Claude Code episodic-memory + opencode SQLite에서 전일 세션을 긁어와 주간 요약을 누적하는 스크립트.
+Claude Code·Codex 기록과 opencode SQLite에서 전일 세션을 긁어와 주간 요약을 누적하는 스크립트.
 
 ## 동작
 
 - **요약 모드** (인자 없음): 어제 1일치 세션 검색 → 요약을 `logs/session-summary.md`에 append
   - 빈 결과(작업 없음)도 헤더만 기록하여 날짜 누락 방지 (`_(작업 없음)_`)
-  - opencode 통합: `INCLUDE_OPENCODE=1` (기본값). DB는 read-only로 직접 읽음 — opencode 바이너리/토큰 미사용. `0`으로 끄면 Claude Code 세션만 사용
+  - opencode 통합: `INCLUDE_OPENCODE=1` (기본값). DB는 read-only로 직접 읽음 — opencode 바이너리/토큰 미사용. `0`으로 끄면 opencode 세션을 뺀다
   - 이전 `미완료 항목`은 stable ID와 로컬 Git patch 근거를 대조하고, 검증된 경우에만
     resolution commit을 표시
   - Claude Code 세션마다 첫 메시지 300자와 마지막 답변의 끝 300자를 모델에 준다. 같은 문구로 여러 번
     시작한 세션은 한 줄로 묶고 가장 늦은 세션의 답변을 쓴다. claude-mem 내부 세션은 뺀다
+  - 사용자가 직접 연 Codex 대화도 같은 형식으로 준다. 며칠째 이어 쓴 대화는 어제 주고받은 부분만 쓰고,
+    어제 답변만 있었던 대화도 넣는다. 하위 에이전트, `codex exec` 자동 실행, Claude가 시킨 Codex 작업은 뺀다.
+    이 서버의 `~/.codex/sessions`만 읽고 `INCLUDE_CODEX=0`으로 끈다
   - 입력이 한도(`SESSION_SUMMARY_MAX_INPUT_BYTES`)를 넘으면 마지막 답변을 150자로 줄이고, 그래도 넘으면
     답변을 뺀 다음 첫 메시지를 200자로 줄인다. 그래도 넘으면 모델을 부르지 않고 실패로 기록한다
   - 기본값은 이 서버의 세션만 요약하고 날짜 제목 아래에 `> 이 서버 작업만 포함`을 적는다.
@@ -61,7 +64,7 @@ HTML comment의 stable ID는 모델에 의미를 맡기지 않는 opaque 식별�
 추적 도입 전의 marker 없는 항목과 이후 marker가 붙은 동일 항목이 함께 남아 있어도 stable ID로
 한 번만 복구한다.
 
-repository 후보는 당일 Claude Code/opencode context에 실제로 등장한 로컬 절대경로만
+repository 후보는 당일 Claude Code/Codex/opencode context에 실제로 등장한 로컬 절대경로만
 사용한다. `git rev-parse --show-toplevel`과 정확히 일치하고 project명이 repository basename과
 유일하게 일치해야 한다. workspace 전체, 부모 디렉토리, remote repository는 검색하지 않는다.
 후보 commit은 제목이 아니라 추가·삭제된 patch line의 item-specific token으로 선별한다.
@@ -125,6 +128,8 @@ resolved 표시만 신뢰하지 말고 Redmine 생성기의 최신 Git 대조를
 | `SESSION_SUMMARY_RESOLUTION_TRACKER` | `session-summary/resolution-tracker.py` |
 | `SESSION_SUMMARY_ARCHIVE_COPY_DIR` | `/opt/sda/backup/session-summary` |
 | `REMOTE_HOSTS` | 없음(이 서버만) |
+| `INCLUDE_CODEX` | `1` |
+| `CODEX_SESSIONS_DIR` | `~/.codex/sessions` |
 
 ## 크론
 
