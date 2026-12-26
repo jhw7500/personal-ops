@@ -519,11 +519,14 @@ def read_codex(path):
             text = re.sub(r'\s+', ' ', ' '.join(texts)).strip()
             if not text:
                 continue
+            # 자정 전에 시킨 일이 자정 뒤에 끝나면 이 날에는 답변만 있다.
+            session = sessions.setdefault(key, {
+                'ts': t, 'local': t.astimezone(TZ).strftime('%Y-%m-%d %H:%M:%S'),
+                'cwd': head.get('cwd') or '', 'first_msg': ''})
             if message['role'] == 'assistant':
                 last_replies[key] = (t, text[-300:])
-            elif key not in sessions:
-                sessions[key] = {'ts': t, 'local': t.astimezone(TZ).strftime('%Y-%m-%d %H:%M:%S'),
-                                 'cwd': head.get('cwd') or '', 'first_msg': text[:300]}
+            else:
+                session['first_msg'] = session['first_msg'] or text[:300]
 
 
 for codex_path in CODEX_FILES:
@@ -554,7 +557,8 @@ sys.stdout.reconfigure(errors='replace')
 print("upd\tdirectory\ttool\tcount\tsession_id\tfirst_msg\tlast_reply")
 for gkey, g in sorted(groups.items(), key=lambda v: v[1]['ts'], reverse=True):
     last_reply = group_replies.get(gkey, (None, '(없음)'))[1]
-    row = [g['local'], g['cwd'], g['tool'], f"x{g['count']}", g['sid'][:8], g['first_msg'], last_reply]
+    row = [g['local'], g['cwd'], g['tool'], f"x{g['count']}", g['sid'][:8],
+           g['first_msg'] or '(이 날 새 요청 없음)', last_reply]
     print('\t'.join(c.replace('\t', ' ').replace('\n', ' ') for c in row))
 PYEOF
 )
@@ -695,7 +699,7 @@ build_prompt() {
 ### A. Claude Code 세션과 Codex 대화 (이미 추출됨)
 컬럼: 시작시각 / 작업디렉토리 / 도구(cc=Claude Code, codex=Codex) / count(동일시드프롬프트반복횟수) / 세션ID(8자) / 첫_user_메시지(300자) / 마지막_답변의_끝(300자)
 count가 \`x2\` 이상이면 같은 프롬프트로 반복 실행된 자동화 세션. 작업 단위로는 1건으로 보세요.
-며칠째 이어 쓴 대화는 첫 메시지가 "진행"처럼 짧을 수 있습니다. 이때는 마지막 답변으로 무엇을 했는지 판단하세요.
+며칠째 이어 쓴 대화는 첫 메시지가 "진행"처럼 짧거나 "(이 날 새 요청 없음)"일 수 있습니다. 이때는 마지막 답변으로 무엇을 했는지 판단하세요.
 디렉토리에 \`[hostname] \` 접두어가 있으면 다른 PC에서 한 작업입니다. 같은 프로젝트(리포)면 통합하되 호스트 차이는 짧게 명시하세요 (예: "(hwjo-1에서도 작업)").
 \`\`\`
 ${CC_CONTEXT:-(Claude Code 세션과 Codex 대화 없음 또는 비활성)}

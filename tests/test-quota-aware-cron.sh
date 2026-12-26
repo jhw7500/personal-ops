@@ -651,6 +651,7 @@ write(before, "aaaaaaaa-1", "vscode", "codex-tui",
       ("user", f"{before}T10:00:00+09:00", "OLD-DAY-PROMPT"),
       ("assistant", f"{before}T10:10:00+09:00", "OLD-DAY-REPLY"),
       ("developer", f"{day}T09:00:00+09:00", "DEVELOPER-TEXT"),
+      ("assistant", f"{day}T00:05:00+09:00", "EARLY-REPLY"),
       ("user", f"{day}T09:00:00+09:00", *injected),
       ("user", f"{day}T09:01:00+09:00", "진행"),
       ("assistant", f"{day}T09:05:00+09:00", "MIDDLE-REPLY"),
@@ -660,6 +661,10 @@ write(before, "aaaaaaaa-1", "vscode", "codex-tui",
 write(day, "bbbbbbbb-2", "cli", "codex-tui",
       ("user", f"{day}T11:00:00+09:00", "진행"),
       ("assistant", f"{day}T11:30:00+09:00", "검토가 남았습니다 SECOND-LAST"))
+# 자정 전에 시킨 일을 자정 뒤에 끝낸 대화. 이 날 새로 보낸 메시지가 없다.
+write(before, "ffffffff-5", "vscode", "codex-tui",
+      ("user", f"{before}T23:59:00+09:00", "OLD-DAY-PROMPT"),
+      ("assistant", f"{day}T00:05:00+09:00", "배포가 남았습니다 OVERNIGHT-LAST"))
 # 사용자가 직접 열지 않은 대화.
 for number, (source, originator) in enumerate((
         ({"subagent": {"thread_spawn": {}}}, "codex-tui"), ("exec", "codex_exec"), ("vscode", "Claude Code"))):
@@ -685,12 +690,14 @@ test_summary_input_has_direct_codex_conversations() {
         "row of the continued conversation" || return 1
     assert_equals 1 "$(grep -cP '\t/work/demo\tcodex\tx1\tbbbbbbbb\t진행\t검토가 남았습니다 SECOND-LAST$' "$calls")" \
         "row of the other conversation" || return 1
-    assert_equals 2 "$(grep -cP '\tcodex\tx' "$calls")" "codex rows" || return 1
-    for unwanted in OLD-DAY-PROMPT OLD-DAY-REPLY DEVELOPER-TEXT INJECTED-RULES INJECTED-ENV MIDDLE-REPLY \
+    assert_equals 1 "$(grep -cP '\tcodex\tx1\tffffffff\t\(이 날 새 요청 없음\)\t배포가 남았습니다 OVERNIGHT-LAST$' "$calls")" \
+        "row of the conversation finished after midnight" || return 1
+    assert_equals 3 "$(grep -cP '\tcodex\tx' "$calls")" "codex rows" || return 1
+    for unwanted in OLD-DAY-PROMPT OLD-DAY-REPLY DEVELOPER-TEXT INJECTED-RULES INJECTED-ENV EARLY-REPLY MIDDLE-REPLY \
         HEAD-CUT NEXT-DAY-REPLY AUTOMATIC-PROMPT AUTOMATIC-REPLY; do
         assert_not_contains "$calls" "$unwanted" || return 1
     done
-    assert_contains "${case_dir}/module/logs/summary.log" 'Codex 대화 추출: 2건'
+    assert_contains "${case_dir}/module/logs/summary.log" 'Codex 대화 추출: 3건'
 }
 
 test_summary_keeps_claude_code_and_codex_apart() {
@@ -710,7 +717,7 @@ PY
     TEST_INCLUDE_CC=1 TEST_INCLUDE_CODEX=1 run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
     calls="${case_dir}/calls"
     assert_equals 1 "$(grep -cP '\tcc\tx1\teeeeeeee\t진행\tCLAUDE-LAST$' "$calls")" "claude code row" || return 1
-    assert_equals 2 "$(grep -cP '\tcodex\tx1\t' "$calls")" "codex rows beside claude code" || return 1
+    assert_equals 3 "$(grep -cP '\tcodex\tx1\t' "$calls")" "codex rows beside claude code" || return 1
 
     rm -f -- "$calls"
     TEST_INCLUDE_CC=1 run_session_summary "$case_dir" >/dev/null 2>&1 || return 1
