@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only GitHub reminders for interactive SSH logins; no persistent cache."""
+"""Read-only GitHub and backup reminders for interactive SSH logins; no persistent cache."""
 
 import argparse
 import json
@@ -8,12 +8,15 @@ import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
 
 CONFIG = Path.home() / ".config/personal-ops/ssh-issue-reminder.json"
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+LOG_TAIL_BYTES = 65536
+LOG_LINE = re.compile(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] (.*)")
 
 
 def read_settings(path):
@@ -37,7 +40,57 @@ def read_settings(path):
             raise ValueError("invalid number")
         if not isinstance(label, str) or not 1 <= len(label) <= 160 or not label.isprintable():
             raise ValueError("invalid label")
+    backups = settings.get("backups", [])
+    if not isinstance(backups, list) or len(backups) > 8:
+        raise ValueError("invalid backup list")
+    for backup in backups:
+        if not isinstance(backup, dict):
+            raise ValueError("invalid backup")
+        for key in ("label", "log", "success"):
+            value = backup[key]
+            if not isinstance(value, str) or not 1 <= len(value) <= 160 or not value.isprintable():
+                raise ValueError("invalid backup text")
+        if not backup["log"].startswith("/"):
+            raise ValueError("invalid backup log")
+        if type(backup["max_age_hours"]) is not int or not 1 <= backup["max_age_hours"] <= 720:
+            raise ValueError("invalid backup age")
     return settings
+
+
+def backup_problem(backup):
+    """Return what is wrong with a daily backup, or None when its last success is recent."""
+    try:
+        with open(backup["log"], "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - LOG_TAIL_BYTES))
+            lines = stream.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return "로그를 읽을 수 없습니다."
+    for line in reversed(lines):
+        match = LOG_LINE.fullmatch(line)
+        if not match or not match[2].startswith(backup["success"]):
+            continue
+        try:
+            last = datetime.strptime(match[1], "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+        # A success dated in the future proves nothing, so it warns as well.
+        if timedelta(0) <= datetime.now() - last <= timedelta(hours=backup["max_age_hours"]):
+            return None
+        return (f"마지막 성공 {last:%Y-%m-%d %H:%M}, "
+                f"최근 {backup['max_age_hours']}시간 안에 성공한 기록이 없습니다.")
+    return "성공 기록이 없습니다."
+
+
+def show_backup_problems(backups, output):
+    problems = [(backup, backup_problem(backup)) for backup in backups]
+    problems = [(backup, problem) for backup, problem in problems if problem]
+    if not problems:
+        return
+    print("\n[백업 알림]", file=output)
+    for backup, problem in problems:
+        print(f"- {backup['label']}: {problem}", file=output)
+        print(f"  로그: {backup['log']}", file=output)
 
 
 def issue_state(issue):
@@ -74,6 +127,8 @@ def show_reminders(config_path, boot_id_path, output, *, preview=False):
         return
     if not settings["enabled"]:
         return
+    # First, because it is local: slow GitHub queries can use up the login hook's time limit.
+    show_backup_problems(settings.get("backups", []), output)
     if not preview:
         try:
             boot_id = UUID(boot_id_path.read_text(encoding="ascii").strip())

@@ -5,11 +5,13 @@
 # crontab:
 #   0 9 * * *    /home/jhw/ai/opencode/projects/personal-ops/session-summary/session-summary.sh
 #   10 9 * * 3   /home/jhw/ai/opencode/projects/personal-ops/session-summary/session-summary.sh rotate
+#   10 15 * * *  /home/jhw/ai/opencode/projects/personal-ops/session-summary/session-summary.sh retry
 #
 # 동작:
-#   - 기본: 어제 1일치 세션을 episodic-memory + opencode SQLite에서 검색 → 요약을 logs/session-summary.md에 누적
+#   - 기본: 어제 1일치 세션을 Claude Code·Codex 기록 + opencode SQLite에서 검색 → 요약을 logs/session-summary.md에 누적
 #   - 빈 결과: 헤더만 기록 (작업 없음 표시)
 #   - rotate: logs/session-summary.md를 archive/로 이동 후 새 파일 시작
+#   - retry: 오늘 요약이 이미 저장됐으면 바로 끝내고, 아니면 기본 동작을 한 번 더 실행
 #   - REMOTE_HOSTS가 있으면 SSH로 원격 ~/.claude/projects/ + opencode.db를 rsync해 합쳐 요약
 
 set -euo pipefail
@@ -30,13 +32,20 @@ MAX_INPUT_BYTES="${SESSION_SUMMARY_MAX_INPUT_BYTES:-65536}"
 TIMEOUT_SECONDS="${SESSION_SUMMARY_TIMEOUT_SECONDS:-180}"
 TIMEOUT_KILL_AFTER_SECONDS="${SESSION_SUMMARY_TIMEOUT_KILL_AFTER_SECONDS:-5}"
 QUOTA_BACKOFF_SECONDS="${SESSION_SUMMARY_QUOTA_BACKOFF_SECONDS:-21600}"
-AUTH_BACKOFF_SECONDS="${SESSION_SUMMARY_AUTH_BACKOFF_SECONDS:-86400}"
+AUTH_BACKOFF_SECONDS="${SESSION_SUMMARY_AUTH_BACKOFF_SECONDS:-21600}"
 RESOLUTION_TRACKING="${SESSION_SUMMARY_RESOLUTION_TRACKING:-1}"
 RESOLUTION_TRACKER="${SESSION_SUMMARY_RESOLUTION_TRACKER:-${SCRIPT_DIR}/resolution-tracker.py}"
 UNRESOLVED_STATE_FILE="${STATE_DIR}/unresolved-items.json"
+REJECTED_FILE="${STATE_DIR}/rejected-generated.md"
 RUN_STARTED_EPOCH=$(date +%s)
 DATE=$(date +%Y-%m-%d)
 YESTERDAY=$(date -d "yesterday" +%Y-%m-%d)
+
+# 주간 아카이브 사본을 둘 다른 디스크. 상위 폴더가 없으면(디스크 미연결) 만들지 않는다.
+ARCHIVE_COPY_DIR="${SESSION_SUMMARY_ARCHIVE_COPY_DIR:-/opt/sda/backup/session-summary}"
+
+# 미완료 항목은 처음 적은 날부터 7일 동안만 싣는다. closed-items.txt에 ID를 적으면 바로 뺀다.
+OPEN_ITEM_ARGS=(--prepared-on "$DATE" --max-age-days 7 --closed-items "${STATE_DIR}/closed-items.txt")
 
 # opencode 세션 포함 여부 (1=포함, 0=제외)
 # DB 파일을 직접 read-only로 읽으므로 opencode 바이너리/토큰 의존 없음
@@ -48,14 +57,18 @@ OPENCODE_DB="${OPENCODE_DB:-/home/jhw/.local/share/opencode/opencode.db}"
 INCLUDE_CC="${INCLUDE_CC:-1}"
 CC_PROJECTS_DIR="${CC_PROJECTS_DIR:-/home/jhw/.claude/projects}"
 
+# 사용자가 직접 연 Codex 대화 포함 여부 (1=포함, 0=제외). 이 서버의 기록만 읽는다.
+INCLUDE_CODEX="${INCLUDE_CODEX:-1}"
+CODEX_SESSIONS_DIR="${CODEX_SESSIONS_DIR:-/home/jhw/.codex/sessions}"
+
 # git 커밋 컨텍스트 포함 여부 (1=포함, 0=제외)
 # 세션에서 발견된 cwd들에서 해당 기간 커밋 추출 (로컬 경로만 — 원격은 [host] 라벨이라 자동 제외)
 INCLUDE_COMMITS="${INCLUDE_COMMITS:-1}"
 
 # 원격 호스트 (Tailscale MagicDNS 등) — 공백 구분
 # 각 호스트의 ~/.claude/projects/ 와 opencode.db를 rsync로 가져와 합쳐 요약
-# 비어있으면 로컬만 사용 (기존 동작과 동일)
-REMOTE_HOSTS="${REMOTE_HOSTS-hwjo-1}"
+# 비어있으면(기본값) 이 서버의 세션만 요약하고, 요약에 그렇게 표시한다
+REMOTE_HOSTS="${REMOTE_HOSTS-}"
 REMOTE_USER="${REMOTE_USER:-jhw}"
 STAGING_DIR="${MODULE_DIR}/staging"
 
@@ -90,6 +103,11 @@ EOF
 
 append_failure_summary() {
     local failure_class=$1
+    # 재시도까지 실패해도 같은 날의 실패 표시는 한 번만 남긴다.
+    if [[ -f "$SUMMARY_FILE" ]] \
+        && grep -Fxq "## ${DATE} (${SEARCH_FROM} ~ ${DATE})" "$SUMMARY_FILE"; then
+        return 0
+    fi
     ensure_header
     cat >> "$SUMMARY_FILE" <<EOF
 
@@ -99,6 +117,33 @@ append_failure_summary() {
 
 _(요약 실패: ${failure_class}, see logs/summary.log)_
 EOF
+}
+
+# 생성된 요약을 주간 파일에 붙인다. 원격 자료가 없으면 날짜 제목 아래에 범위를 적는다.
+append_generated_summary() {
+    local generated_file=$1
+    ensure_header
+    echo "" >> "$SUMMARY_FILE"
+    if [[ -n "$ACTIVE_REMOTES" ]]; then
+        cat "$generated_file" >> "$SUMMARY_FILE"
+    else
+        awk -v heading="## ${DATE}" '
+            { print }
+            !marked && index($0 " ", heading " ") == 1 {
+                print ""
+                print "> 이 서버 작업만 포함"
+                marked = 1
+            }
+        ' "$generated_file" >> "$SUMMARY_FILE"
+    fi
+}
+
+# 오늘 요약이 이미 주간 파일에 붙었는지 로그로 판단한다. 로테이트가 주간 파일을 옮겨도
+# 맞고, 붙인 뒤 상태 교체만 실패한 날도 다시 요약하지 않는다.
+published_today() {
+    [[ -f "$LOGFILE" ]] && grep -Eq \
+        "^\\[${DATE}\\] (요약 추가 완료|검색된 세션 없음 — 헤더만 기록|resolution state replace failed after summary append)" \
+        "$LOGFILE"
 }
 
 write_backoff() {
@@ -127,6 +172,17 @@ classify_claude_failure() {
     fi
 }
 
+# 아카이브는 git에 없으므로, 아직 없는 파일까지 모두 다른 디스크에 복사한다.
+# rsync는 다 받은 뒤에만 파일을 바꾸므로, 도중에 끊겨도 잘린 사본이 남지 않는다.
+copy_archives() {
+    if { [[ -d "$ARCHIVE_COPY_DIR" ]] || mkdir -m 700 "$ARCHIVE_COPY_DIR" 2>> "$LOGFILE"; } \
+        && rsync -a -- "$ARCHIVE_DIR"/summary-*.md "$ARCHIVE_COPY_DIR/" 2>> "$LOGFILE"; then
+        echo "[$DATE] 아카이브 사본 저장: ${ARCHIVE_COPY_DIR}" >> "$LOGFILE"
+    else
+        echo "[$DATE] 아카이브 사본 실패: ${ARCHIVE_COPY_DIR}" >> "$LOGFILE"
+    fi
+}
+
 exec 8>"$LOCK_FILE"
 
 # --- 로테이트 모드 ---
@@ -144,6 +200,7 @@ if [[ "${1:-}" == "rotate" ]]; then
             if ! "$RESOLUTION_TRACKER" carryover \
                 --summary "$SUMMARY_FILE" \
                 --state "$UNRESOLVED_STATE_FILE" \
+                "${OPEN_ITEM_ARGS[@]}" \
                 --output "$CARRYOVER_FILE" >> "$LOGFILE" 2>&1; then
                 rm -f -- "$CARRYOVER_FILE"
                 echo "[$DATE] 로테이트 실패: resolution carryover 생성 실패" >> "$LOGFILE"
@@ -170,6 +227,7 @@ if [[ "${1:-}" == "rotate" ]]; then
             fi
         fi
         echo "[$DATE] 아카이브 완료: ${ARCHIVE_NAME}" >> "$LOGFILE"
+        copy_archives
     else
         echo "[$DATE] 로테이트 대상 없음 (파일 비어있거나 없음)" >> "$LOGFILE"
     fi
@@ -186,6 +244,11 @@ echo "[$DATE] ===== 세션 요약 시작: $(date) =====" >> "$LOGFILE"
 
 if ! flock -n 8; then
     echo "[$DATE] skipped: already running" >> "$LOGFILE"
+    exit 0
+fi
+
+if [[ "${1:-}" == "retry" ]] && published_today; then
+    echo "[$DATE] 재시도 생략: 오늘 요약이 이미 있음" >> "$LOGFILE"
     exit 0
 fi
 
@@ -320,18 +383,19 @@ PYEOF
     fi
 fi
 
-# --- Claude Code 세션 추출 (로컬 + 원격 staging 모두) ---
-# ~/.claude/projects/*/*.jsonl을 시간 기반으로 직접 스캔
+# --- Claude Code 세션(로컬 + 원격 staging)과 Codex 대화(로컬) 추출 ---
+# ~/.claude/projects/*/*.jsonl과 ~/.codex/sessions/*/*/*/rollout-*.jsonl을 시간 기반으로 직접 스캔
 CC_CONTEXT=""
-if [[ "$INCLUDE_CC" == "1" ]]; then
+if [[ "$INCLUDE_CC" == "1" || "$INCLUDE_CODEX" == "1" ]]; then
     CC_RAW=$(python3 - <<PYEOF 2>>"$LOGFILE" || true
-import os, json, glob, re
+import os, json, glob, re, sys
 from datetime import datetime, timezone, timedelta
 
 SOURCES = [
     ("", "${CC_PROJECTS_DIR}"),
 ${EXTRA_CC_SOURCES_PY}]
-SOURCES = [(lbl, p) for (lbl, p) in SOURCES if os.path.isdir(p)]
+SOURCES = [(lbl, p) for (lbl, p) in SOURCES if "${INCLUDE_CC}" == "1" and os.path.isdir(p)]
+CODEX_FILES = glob.glob("${CODEX_SESSIONS_DIR}/*/*/*/rollout-*.jsonl") if "${INCLUDE_CODEX}" == "1" else []
 SEARCH_FROM = "${SEARCH_FROM}"
 SEARCH_TO   = "${DATE}"
 TZ = timezone(timedelta(hours=9))  # Asia/Seoul
@@ -345,12 +409,16 @@ end_utc   = end_local.astimezone(timezone.utc)
 NOISE = re.compile(r'^<(local-command-caveat|command-(?:name|message|args)|system-reminder|user-prompt-submit-hook)[^>]*>.*?</\1>\s*', re.DOTALL)
 TAG_OPEN = re.compile(r'^<[a-zA-Z][a-zA-Z0-9_-]*[^>]*>\s*')
 
-sessions = {}  # (label, session_id) -> {ts, local, cwd, first_msg}
+sessions = {}  # (도구, label, session_id) -> {ts, local, cwd, first_msg}
+last_replies = {}  # (도구, label, session_id) -> (ts, 마지막 답변의 끝 300자)
 mtime_floor = start_utc.timestamp() - 86400  # 하루 여유
 
 for label, projects_dir in SOURCES:
     prefix = f"[{label}] " if label else ""
     for jsonl_path in glob.glob(os.path.join(projects_dir, '*', '*.jsonl')):
+        # claude-mem이 기록용으로 돌리는 내부 세션은 사용자의 작업이 아니다.
+        if 'claude-mem-observer-sessions' in jsonl_path:
+            continue
         try:
             if os.path.getmtime(jsonl_path) < mtime_floor:
                 continue
@@ -366,7 +434,7 @@ for label, projects_dir in SOURCES:
                     d = json.loads(line)
                 except Exception:
                     continue
-                if d.get('type') != 'user' or d.get('isMeta'):
+                if d.get('type') not in ('user', 'assistant') or d.get('isMeta'):
                     continue
                 ts = d.get('timestamp')
                 if not ts:
@@ -380,12 +448,23 @@ for label, projects_dir in SOURCES:
                 sid = d.get('sessionId', '')
                 if not sid:
                     continue
-                key = (label, sid)
+                key = ('cc', label, sid)
+                msg = d.get('message') or {}
+                content = msg.get('content') if isinstance(msg, dict) else None
+                if d['type'] == 'assistant':
+                    # 서브에이전트 답변과 도구가 만든 오류 문구(<synthetic>)는 뺀다.
+                    if (d.get('isSidechain') or not isinstance(content, list)
+                            or msg.get('model') == '<synthetic>'):
+                        continue
+                    reply = ' '.join(item.get('text') or '' for item in content
+                                     if isinstance(item, dict) and item.get('type') == 'text')
+                    reply = re.sub(r'\s+', ' ', reply).strip()
+                    if reply and (key not in last_replies or last_replies[key][0] <= t):
+                        last_replies[key] = (t, reply[-300:])
+                    continue
                 # 같은 (호스트,세션)의 더 늦은 메시지면 skip (가장 이른 user 메시지 = 시드)
                 if key in sessions and sessions[key]['ts'] <= t:
                     continue
-                msg = d.get('message') or {}
-                content = msg.get('content') if isinstance(msg, dict) else None
                 text = ''
                 if isinstance(content, str):
                     text = content
@@ -411,30 +490,86 @@ for label, projects_dir in SOURCES:
                 local_str = t.astimezone(TZ).strftime('%Y-%m-%d %H:%M:%S')
                 sessions[key] = {'ts': t, 'local': local_str, 'cwd': labeled_cwd, 'first_msg': preview}
 
+# Codex가 사용자 메시지 자리에 넣는 안내문
+INJECTED = ('# AGENTS.md instructions', '<environment_context>', '<image', '</image')
+
+
+def read_codex(path):
+    with open(path, encoding='utf-8', errors='replace') as f:
+        head = json.loads(f.readline())['payload']
+        # 하위 에이전트는 source가 dict, 자동 실행은 exec다. Claude가 시킨 작업은 Claude 세션에 이미 있다.
+        if head['source'] not in ('cli', 'vscode') or head.get('originator') == 'Claude Code':
+            return
+        key = ('codex', '', head['id'])
+        for line in f:
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            message = d.get('payload')
+            if (d.get('type') != 'response_item' or message.get('type') != 'message'
+                    or message.get('role') not in ('user', 'assistant')):
+                continue
+            t = datetime.fromisoformat(d['timestamp'].replace('Z', '+00:00'))
+            if not (start_utc <= t < end_utc):
+                continue
+            texts = [item.get('text') or '' for item in message['content']]
+            if message['role'] == 'user':
+                texts = [text for text in texts if not text.lstrip().startswith(INJECTED)]
+            text = re.sub(r'\s+', ' ', ' '.join(texts)).strip()
+            if not text:
+                continue
+            # 자정 전에 시킨 일이 자정 뒤에 끝나면 이 날에는 답변만 있다.
+            session = sessions.setdefault(key, {
+                'ts': t, 'local': t.astimezone(TZ).strftime('%Y-%m-%d %H:%M:%S'),
+                'cwd': head.get('cwd') or '', 'first_msg': ''})
+            if message['role'] == 'assistant':
+                last_replies[key] = (t, text[-300:])
+            else:
+                session['first_msg'] = session['first_msg'] or text[:300]
+
+
+for codex_path in CODEX_FILES:
+    try:
+        if os.path.getmtime(codex_path) >= mtime_floor:
+            read_codex(codex_path)
+    except Exception as error:
+        print(f'# codex skip {codex_path}: {error!r}', file=sys.stderr)
+
 # 중복 시드 메시지 dedup (자동화 봇이 동일 프롬프트로 반복 실행되는 경우 압축)
 # 키: (labeled_cwd, first_msg 앞 120자) — 라벨이 다르면 별개 그룹 (호스트 구분 유지)
+# 마지막 답변은 그룹에서 가장 늦은 것을 쓴다. 남은 일은 최신 세션에만 맞게 적혀 있다.
+# Codex 대화는 사람이 연 것뿐이고 "진행"처럼 같은 말로 이어 쓰는 일이 많아 묶지 않는다.
 groups = {}
+group_replies = {}
 for key, s in sessions.items():
-    gkey = (s['cwd'], s['first_msg'][:120])
+    gkey = key if key[0] == 'codex' else (s['cwd'], s['first_msg'][:120])
+    if key in last_replies:
+        group_replies[gkey] = max(last_replies[key], group_replies.get(gkey, last_replies[key]))
     g = groups.get(gkey)
     if g is None or s['ts'] < g['ts']:
-        groups[gkey] = {**s, 'sid': key[1], 'count': (g['count'] if g else 0) + 1}
+        groups[gkey] = {**s, 'tool': key[0], 'sid': key[2], 'count': (g['count'] if g else 0) + 1}
     else:
         g['count'] += 1
 
-print("upd\tdirectory\tcount\tsession_id\tfirst_msg")
-for g in sorted(groups.values(), key=lambda v: v['ts'], reverse=True):
-    row = [g['local'], g['cwd'], f"x{g['count']}", g['sid'][:8], g['first_msg']]
+# 깨진 문자 하나 때문에 나머지 세션이 빠지지 않게 한다.
+sys.stdout.reconfigure(errors='replace')
+print("upd\tdirectory\ttool\tcount\tsession_id\tfirst_msg\tlast_reply")
+for gkey, g in sorted(groups.items(), key=lambda v: v[1]['ts'], reverse=True):
+    last_reply = group_replies.get(gkey, (None, '(없음)'))[1]
+    row = [g['local'], g['cwd'], g['tool'], f"x{g['count']}", g['sid'][:8],
+           g['first_msg'] or '(이 날 새 요청 없음)', last_reply]
     print('\t'.join(c.replace('\t', ' ').replace('\n', ' ') for c in row))
 PYEOF
 )
 
-    CC_LINES=$(printf '%s\n' "$CC_RAW" | tail -n +2 | grep -c . || true)
-    if [[ "$CC_LINES" -gt 0 ]]; then
+    CC_LINES=$(printf '%s\n' "$CC_RAW" | awk -F'\t' '$3 == "cc"' | wc -l)
+    CODEX_LINES=$(printf '%s\n' "$CC_RAW" | awk -F'\t' '$3 == "codex"' | wc -l)
+    if (( CC_LINES + CODEX_LINES > 0 )); then
         CC_CONTEXT="$CC_RAW"
-        echo "[$DATE] Claude Code 세션 추출: ${CC_LINES}건" >> "$LOGFILE"
+        echo "[$DATE] Claude Code 세션 추출: ${CC_LINES}건, Codex 대화 추출: ${CODEX_LINES}건" >> "$LOGFILE"
     else
-        echo "[$DATE] Claude Code 세션 없음 (기간: $SEARCH_FROM ~ $DATE)" >> "$LOGFILE"
+        echo "[$DATE] Claude Code 세션과 Codex 대화 없음 (기간: $SEARCH_FROM ~ $DATE)" >> "$LOGFILE"
     fi
 fi
 
@@ -528,7 +663,7 @@ if [[ "$RESOLUTION_TRACKING" == "1" ]]; then
     if ! "$RESOLUTION_TRACKER" prepare \
         --summary "$SUMMARY_FILE" \
         "${PRIOR_SUMMARY_ARGS[@]}" \
-        --prepared-on "$DATE" \
+        "${OPEN_ITEM_ARGS[@]}" \
         --state "$UNRESOLVED_STATE_FILE" \
         --manifest "$MANIFEST_FILE" \
         --context "$RESOLUTION_CONTEXT_FILE" \
@@ -542,17 +677,32 @@ if [[ "$RESOLUTION_TRACKING" == "1" ]]; then
     fi
 fi
 
-PROMPT=$(cat <<PROMPT_END
+# 세션 목록의 첫 메시지는 앞 $1자, 마지막 답변은 끝 $2자만 남긴다.
+shorten_sessions() {
+    python3 -c '
+import sys
+first, reply = int(sys.argv[1]), int(sys.argv[2])
+for number, line in enumerate(sys.stdin):
+    cells = line.rstrip("\n").split("\t")
+    if number:
+        cells[-2:] = [cells[-2][:first], cells[-1][-reply:] if reply else ""]
+    print("\t".join(cells))
+' "$1" "$2"
+}
+
+build_prompt() {
+    cat <<PROMPT_END
 당신은 업무 세션 정리 비서입니다. 오늘: ${DATE}, 검색 시작일: ${SEARCH_FROM}
 
 네 종류의 사실 컨텍스트가 사전 추출되어 아래에 제공됩니다. 추가 도구 호출 없이 이 컨텍스트만으로 종합 요약하세요.
 
-### A. Claude Code 세션 (이미 추출됨)
-컬럼: 시작시각 / 작업디렉토리 / count(동일시드프롬프트반복횟수) / 세션ID(8자) / 첫_user_메시지(300자)
+### A. Claude Code 세션과 Codex 대화 (이미 추출됨)
+컬럼: 시작시각 / 작업디렉토리 / 도구(cc=Claude Code, codex=Codex) / count(동일시드프롬프트반복횟수) / 세션ID(8자) / 첫_user_메시지(300자) / 마지막_답변의_끝(300자)
 count가 \`x2\` 이상이면 같은 프롬프트로 반복 실행된 자동화 세션. 작업 단위로는 1건으로 보세요.
+며칠째 이어 쓴 대화는 첫 메시지가 "진행"처럼 짧거나 "(이 날 새 요청 없음)"일 수 있습니다. 이때는 마지막 답변으로 무엇을 했는지 판단하세요.
 디렉토리에 \`[hostname] \` 접두어가 있으면 다른 PC에서 한 작업입니다. 같은 프로젝트(리포)면 통합하되 호스트 차이는 짧게 명시하세요 (예: "(hwjo-1에서도 작업)").
 \`\`\`
-${CC_CONTEXT:-(Claude Code 세션 없음 또는 비활성)}
+${CC_CONTEXT:-(Claude Code 세션과 Codex 대화 없음 또는 비활성)}
 \`\`\`
 
 ### B. opencode 세션 (이미 추출됨)
@@ -578,14 +728,17 @@ ${RESOLUTION_CONTEXT:-(이전 미완료 항목 없음 또는 추적 비활성)}
 \`\`\`
 
 ## 요약 작성 규칙
-- A·B를 종합해 같은 프로젝트(=같은 디렉토리/주제)는 한 항목으로 통합. 도구 구분이 필요하면 \`[cc]\`/\`[oc]\` 태그를 붙이세요.
+- A·B를 종합해 같은 프로젝트(=같은 디렉토리/주제)는 한 항목으로 통합. 도구 구분이 필요하면 \`[cc]\`/\`[codex]\`/\`[oc]\` 태그를 붙이세요.
 - 같은 git repo를 두 PC에서 작업했으면 한 항목으로 통합하고 호스트 차이만 짧게 메모.
 - A·B·C가 모두 비어 있고 D에 ITEM도 없으면 아무 출력도 하지 마세요 (빈 출력).
 - D의 기존 ITEM은 누락·중복 없이 정확히 한 번 출력하고 숨은 unresolved-id를 그대로 다음 줄에 복사하세요.
 - 해결 표시는 해당 ITEM에 나열된 CANDIDATE SHA만 사용하세요. 커밋 제목만으로 해결 처리 금지이며 diff 근거가 실제 항목을 해결한다고 판단될 때만 \`[x]\`로 바꾸세요.
 - 기존 ITEM의 원문·프로젝트·우선순위·숫자·단위·코드 심볼은 절대 변경하지 마세요. 숫자 집계·환산·반올림과 조수사(개/건/회) 변경도 금지합니다.
 - 검증 불가, 후보 없음, 판단 불충분이면 원본 \`[ ]\` 줄과 unresolved-id를 그대로 출력하세요.
+- D에 없는 새 미완료 항목을 기존 ITEM 뒤에 추가하세요. A의 마지막 답변이 남은 일·확인할 일·사용자 결정 대기를 말한 경우만 대상이고, 근거가 없으면 만들지 마세요.
+- 새 항목은 중요한 순서로 최대 5건이고 우선순위 글자로 줄을 끝내세요. 설명이나 unresolved-id 주석을 붙이지 마세요. D의 ITEM과 같은 일은 표현이 달라도 새로 쓰지 마세요.
 - 중요: 구분선(---)부터 바로 시작. 다른 설명/인사/상태 보고 없이 형식만 출력.
+- 미완료 항목 구간에는 항목 줄과 unresolved-id 주석만 쓰세요. 해결 여부를 판단한 이유는 쓰지 마세요.
 
 ## 출력 형식
 
@@ -611,9 +764,21 @@ ${RESOLUTION_CONTEXT:-(이전 미완료 항목 없음 또는 추적 비활성)}
 ### 기술 메모
 세션 중 발견된 중요한 기술 사항 (없으면 생략).
 PROMPT_END
-)
+}
 
+PROMPT=$(build_prompt)
 PROMPT_BYTES=$(LC_ALL=C printf '%s' "$PROMPT" | wc -c | tr -d ' ')
+# 세션이 많은 날에도 요약이 빠지지 않도록, 한도를 넘으면 마지막 답변부터 줄인다.
+for lengths in "300 150" "300 0" "200 0"; do
+    if (( PROMPT_BYTES <= MAX_INPUT_BYTES )) || [[ -z "$CC_CONTEXT" ]]; then
+        break
+    fi
+    read -r first_chars reply_chars <<< "$lengths"
+    CC_CONTEXT=$(printf '%s\n' "$CC_CONTEXT" | shorten_sessions "$first_chars" "$reply_chars")
+    PROMPT=$(build_prompt)
+    echo "[$DATE] 입력이 한도를 넘어 세션 목록을 줄임 input_bytes=${PROMPT_BYTES} 첫 메시지=${first_chars}자 마지막 답변=${reply_chars}자" >> "$LOGFILE"
+    PROMPT_BYTES=$(LC_ALL=C printf '%s' "$PROMPT" | wc -c | tr -d ' ')
+done
 if (( PROMPT_BYTES > MAX_INPUT_BYTES )); then
     echo "[$DATE] Claude 호출 생략 class=input-limit input_bytes=${PROMPT_BYTES} max_input_bytes=${MAX_INPUT_BYTES}" >> "$LOGFILE"
     append_failure_summary input-limit
@@ -638,10 +803,17 @@ set +e
     > "$TMPFILE" 2> "$ERRFILE"
 CLAUDE_EXIT=$?
 set -e
-cat "$ERRFILE" >> "$LOGFILE"
+# 마지막 줄에 개행이 없으면 붙인다. 다음 로그가 줄 처음에서 시작해야 재시도가 읽는다.
+sed '$a\' "$ERRFILE" >> "$LOGFILE"
 
 # claude 자체가 실패한 경우: 빈 출력과 구분해서 명시적으로 기록
 if [[ $CLAUDE_EXIT -ne 0 ]]; then
+    # claude는 오류 문구를 stdout으로 내보낸다. 모델 본문이 섞일 수 있어 기록만 하고
+    # 분류에는 쓰지 않는다.
+    if [[ -s "$TMPFILE" ]]; then
+        printf '[%s] Claude stdout: %s\n' "$DATE" \
+            "$(head -c 2000 "$TMPFILE" | tr '\n' ' ')" >> "$LOGFILE"
+    fi
     FAILURE_CLASS=$(classify_claude_failure "$CLAUDE_EXIT" "$ERRFILE")
     echo "[$DATE] Claude 호출 실패 class=${FAILURE_CLASS} exit=${CLAUDE_EXIT}" >> "$LOGFILE"
     case "$FAILURE_CLASS" in
@@ -657,22 +829,19 @@ fi
 if [[ "$RESOLUTION_TRACKING" == "0" ]]; then
     if [[ ! -s "$TMPFILE" ]] || ! grep -q '[^[:space:]]' "$TMPFILE"; then
         echo "[$DATE] 검색된 세션 없음 — 헤더만 기록" >> "$LOGFILE"
-        ensure_header
-        cat >> "$SUMMARY_FILE" <<EOF
-
+        cat > "$TMPFILE" <<EOF
 ---
 
 ## ${DATE} (${SEARCH_FROM} ~ ${DATE})
 
 _(작업 없음)_
 EOF
+        append_generated_summary "$TMPFILE"
         echo "[$DATE] ===== 완료 (빈 헤더) =====" >> "$LOGFILE"
         exit 0
     fi
 
-    ensure_header
-    echo "" >> "$SUMMARY_FILE"
-    cat "$TMPFILE" >> "$SUMMARY_FILE"
+    append_generated_summary "$TMPFILE"
     echo "[$DATE] 요약 추가 완료: $(date)" >> "$LOGFILE"
     echo "[$DATE] ===== 전체 완료 =====" >> "$LOGFILE"
     exit 0
@@ -696,15 +865,19 @@ if ! "$RESOLUTION_TRACKER" reconcile \
     --manifest "$MANIFEST_FILE" \
     --validated "$VALIDATED_FILE" \
     --next-state "$NEXT_STATE_FILE" >> "$LOGFILE" 2>&1; then
+    # 거부된 출력은 원인을 볼 수 있게 최근 1건만 남긴다.
+    if install -m 600 "$TMPFILE" "$REJECTED_FILE" 2>> "$LOGFILE"; then
+        echo "[$DATE] 거부된 출력 보관: ${REJECTED_FILE}" >> "$LOGFILE"
+    else
+        echo "[$DATE] 거부된 출력 보관 실패" >> "$LOGFILE"
+    fi
     echo "[$DATE] resolution tracker reconcile failed" >> "$LOGFILE"
     append_failure_summary other
     echo "[$DATE] ===== 완료 (resolution reconcile 실패) =====" >> "$LOGFILE"
     exit 0
 fi
 
-ensure_header
-echo "" >> "$SUMMARY_FILE"
-cat "$VALIDATED_FILE" >> "$SUMMARY_FILE"
+append_generated_summary "$VALIDATED_FILE"
 
 if ! mv -fT "$NEXT_STATE_FILE" "$UNRESOLVED_STATE_FILE"; then
     echo "[$DATE] resolution state replace failed after summary append" >> "$LOGFILE"

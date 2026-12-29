@@ -22,11 +22,14 @@ from typing import Any, Sequence
 
 SCHEMA = 1
 OPEN_LIMIT = 100
+NEW_OPEN_LIMIT = 5
 RESOLVED_LIMIT = 200
 GIT_TIMEOUT_SECONDS = 5
 GIT_OUTPUT_LIMIT = 1024 * 1024
 ITEM_CONTEXT_LIMIT = 4 * 1024
 TOTAL_CONTEXT_LIMIT = 32 * 1024
+# Candidates are added only while all cards together stay within this size.
+CANDIDATE_CONTEXT_LIMIT = 16 * 1024
 STATE_FIELDS = {
     "id",
     "text",
@@ -54,6 +57,11 @@ OPEN_RE = re.compile(
     r"^- \[ \] (?P<text>.+?) — (?P<project>[^—]+?) — "
     r"(?P<priority>높|중|낮)(?: \[검증 필요\])?$"
 )
+# A new item is still usable when the model adds a note after the priority.
+OPEN_WITH_NOTE_RE = re.compile(
+    r"^- \[ \] (?P<text>.+?) — (?P<project>[^—]+?) — (?P<priority>높|중|낮)\s"
+)
+LIST_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s")
 MARKER_RE = re.compile(
     r"^<!-- unresolved-id:(?P<id>unresolved-[0-9a-f]{12}) -->$"
 )
@@ -842,29 +850,28 @@ def _render_item_card(item: dict[str, Any]) -> str:
 
 
 def apply_context_limits(items: list[dict[str, Any]]) -> None:
-    total_bytes = 0
-    for item in items:
-        if item["status"] != "open":
+    open_items = [item for item in items if item["status"] == "open"]
+    bare_sizes = []
+    for item in open_items:
+        bare = {**item, "candidates": [], "verification": "git-unavailable"}
+        bare_size = len(_render_item_card(bare).encode("utf-8")) + 2
+        if bare_size > ITEM_CONTEXT_LIMIT:
+            raise TrackerError(f"item context limit exceeded for {item['id']}")
+        bare_sizes.append(bare_size)
+    # Every item keeps its card. Candidates only use the room that is left.
+    total_bytes = sum(bare_sizes)
+    if total_bytes > TOTAL_CONTEXT_LIMIT:
+        raise TrackerError("total resolution context limit exceeded")
+    for item, bare_size in zip(open_items, bare_sizes):
+        if not item["candidates"]:
             continue
-        card = _render_item_card(item)
-        card_bytes = len(card.encode("utf-8"))
-        if card_bytes > ITEM_CONTEXT_LIMIT and item["candidates"]:
+        card_size = len(_render_item_card(item).encode("utf-8")) + 2
+        grown_total = total_bytes - bare_size + card_size
+        if card_size > ITEM_CONTEXT_LIMIT or grown_total > CANDIDATE_CONTEXT_LIMIT:
             item["candidates"] = []
             item["verification"] = "git-unavailable"
-            card = _render_item_card(item)
-            card_bytes = len(card.encode("utf-8"))
-        if card_bytes > ITEM_CONTEXT_LIMIT:
-            raise TrackerError(f"item context limit exceeded for {item['id']}")
-        separator_bytes = 2 if total_bytes else 0
-        if total_bytes + separator_bytes + card_bytes + 1 > TOTAL_CONTEXT_LIMIT:
-            if item["candidates"]:
-                item["candidates"] = []
-                item["verification"] = "git-unavailable"
-                card = _render_item_card(item)
-                card_bytes = len(card.encode("utf-8"))
-            if total_bytes + separator_bytes + card_bytes + 1 > TOTAL_CONTEXT_LIMIT:
-                raise TrackerError("total resolution context limit exceeded")
-        total_bytes += separator_bytes + card_bytes
+        else:
+            total_bytes = grown_total
 
 
 def render_context(items: list[dict[str, Any]]) -> str:
@@ -898,10 +905,45 @@ def _atomic_write(path: Path, content: bytes) -> None:
         raise
 
 
-def prepare(args: argparse.Namespace) -> None:
+def _prepared_on(args: argparse.Namespace) -> str:
     prepared_on = args.prepared_on or date.today().isoformat()
     if not _valid_iso_date(prepared_on):
         raise TrackerError("invalid prepared date")
+    return prepared_on
+
+
+def drop_finished_items(
+    items: list[dict[str, Any]], args: argparse.Namespace
+) -> list[dict[str, Any]]:
+    """Leave out open items that are too old or that the user closed by hand.
+
+    The summary files still hold these items, so filter what was recovered from
+    them. Removing an item from the state file alone brings it back. An item that
+    a summary already marks as resolved is a record, not an open item.
+    """
+    closed: set[str] = set()
+    if args.closed_items is not None and Path(args.closed_items).is_file():
+        for line in Path(args.closed_items).read_text(encoding="utf-8").splitlines():
+            closed.update(word for word in line.split() if ID_RE.fullmatch(word))
+    today = date.fromisoformat(_prepared_on(args))
+
+    def finished(item: dict[str, Any]) -> bool:
+        age_days = (today - date.fromisoformat(item["opened_on"])).days
+        return item["id"] in closed or (
+            args.max_age_days is not None and age_days >= args.max_age_days
+        )
+
+    return [
+        item
+        for item in items
+        if item["status"] != "open"
+        or _has_published_resolution(item)
+        or not finished(item)
+    ]
+
+
+def prepare(args: argparse.Namespace) -> None:
+    prepared_on = _prepared_on(args)
     summary_path = Path(args.summary)
     try:
         markdown = (
@@ -921,8 +963,11 @@ def prepare(args: argparse.Namespace) -> None:
     items = recover_items(
         summary_items, load_state(Path(args.state)), repositories
     )
+    items = drop_finished_items(items, args)
     attach_candidates(items, repositories)
     recover_published_resolutions(items)
+    # A published resolution that Git does not confirm is an open item again.
+    items = drop_finished_items(items, args)
     apply_context_limits(items)
     open_count = sum(item["status"] == "open" for item in items)
     if open_count > OPEN_LIMIT:
@@ -1043,6 +1088,7 @@ def carryover(args: argparse.Namespace) -> None:
     items = recover_items(
         parse_summary(markdown), load_state(Path(args.state)), []
     )
+    items = drop_finished_items(items, args)
     open_count = sum(
         item["status"] == "open" and not _has_published_resolution(item)
         for item in items
@@ -1107,6 +1153,44 @@ def _daily_date(lines: list[str]) -> str:
     return dates[0]
 
 
+def _fence(line: str) -> tuple[int, bool] | None:
+    """Return the length of a code fence line and whether it only can open a block."""
+    text = line.strip()
+    info = text.lstrip("`")
+    size = len(text) - len(info)
+    # A line with more backticks after the first run is inline code, not a fence.
+    return (size, bool(info)) if size >= 3 and "`" not in info else None
+
+
+def _strip_outer_fence(lines: list[str]) -> list[str]:
+    """Remove a code fence that wraps the whole answer, date heading included."""
+    heading = next(
+        index for index, line in enumerate(lines) if DATE_HEADING_RE.match(line)
+    )
+    before = [index for index in range(heading) if _fence(lines[index])]
+    if len(before) % 2 == 0:
+        return lines
+    outer_size = _fence(lines[before[-1]])[0]
+    inner_size = 0
+    ends = []
+    for index in range(heading + 1, len(lines)):
+        fence = _fence(lines[index])
+        if fence is None:
+            continue
+        size, opens = fence
+        if inner_size:
+            if not opens and size >= inner_size:
+                inner_size = 0
+        elif opens or size < outer_size:
+            inner_size = size
+        else:
+            ends.append(index)
+    if len(ends) > 1:
+        raise TrackerError("cannot tell where the outer code fence ends")
+    outer = {before[-1], *ends}
+    return [line for index, line in enumerate(lines) if index not in outer]
+
+
 def _incomplete_section(lines: list[str]) -> tuple[int, int, bool]:
     headings = [index for index, line in enumerate(lines) if line == "### 미완료 항목"]
     if len(headings) > 1:
@@ -1131,26 +1215,64 @@ def _incomplete_section(lines: list[str]) -> tuple[int, int, bool]:
 
 
 def _generated_entries(
-    lines: list[str], start: int, end: int, section_exists: bool
-) -> list[tuple[str, str | None]]:
+    lines: list[str],
+    start: int,
+    end: int,
+    section_exists: bool,
+    known_ids: set[str],
+) -> tuple[list[tuple[str, str | None]], int]:
     entries: list[tuple[str, str | None]] = []
+    dropped = 0
+    dropped_fences = 0
+    # Line number of the last entry while it has no marker and only prose followed.
+    unmarked_entry: int | None = None
+
+    def drop(line_number: int, line: str) -> None:
+        nonlocal dropped
+        print(
+            f"resolution tracker: dropped line {line_number} in generated "
+            f"incomplete section: {line}",
+            file=sys.stderr,
+        )
+        dropped += 1
+
     index = start + 1 if section_exists else start
     while index < end:
         line = lines[index]
         if not line.strip():
             index += 1
             continue
-        if not line.startswith("- ["):
-            raise TrackerError("unsafe content in generated incomplete section")
+        if OPEN_RE.match(line.strip()):
+            line = line.strip()
+        elif not line.startswith("- ["):
+            # The model sometimes explains itself here. Losing that line is
+            # better than losing the whole day, so report it and go on.
+            drop(index + 1, line)
+            dropped_fences += _fence(line) is not None
+            marker_match = MARKER_RE.match(line.strip())
+            if (
+                marker_match
+                and marker_match.group("id") in known_ids
+                and unmarked_entry is not None
+            ):
+                # The entry restates this prior item. Keep the prior item only.
+                drop(unmarked_entry, entries.pop()[0])
+            if marker_match or LIST_RE.match(line):
+                unmarked_entry = None
+            index += 1
+            continue
         marker_id = None
         if index + 1 < end:
-            marker_match = MARKER_RE.match(lines[index + 1])
+            marker_match = MARKER_RE.match(lines[index + 1].strip())
             if marker_match:
                 marker_id = marker_match.group("id")
                 index += 1
         entries.append((line, marker_id))
+        unmarked_entry = index + 1 if marker_id is None else None
         index += 1
-    return entries
+    if dropped_fences % 2:
+        raise TrackerError("half of a code fence is in the incomplete section")
+    return entries, dropped
 
 
 def _authorized_candidate(
@@ -1236,13 +1358,14 @@ def reconcile(args: argparse.Namespace) -> None:
         raise TrackerError(f"cannot read generated markdown: {error}") from error
     lines = generated.splitlines()
     resolved_on = _daily_date(lines)
+    lines = _strip_outer_fence(lines)
     if resolved_on != manifest["prepared_on"]:
         raise TrackerError("generated date does not match prepared date")
     section_start, section_end, section_exists = _incomplete_section(lines)
-    generated_entries = _generated_entries(
-        lines, section_start, section_end, section_exists
-    )
     manifest_ids = {item["id"] for item in manifest["items"]}
+    generated_entries, dropped_count = _generated_entries(
+        lines, section_start, section_end, section_exists, manifest_ids
+    )
     generated_by_id: dict[str, list[str]] = {}
     unknown_entries: list[str] = []
     for line, marker_id in generated_entries:
@@ -1309,8 +1432,9 @@ def reconcile(args: argparse.Namespace) -> None:
     repositories = _manifest_repositories(manifest)
     occurrence_counts: dict[tuple[str, str, str], int] = {}
     known_state_ids = {item["id"] for item in open_items + resolved_items}
+    new_items: list[tuple[dict[str, Any], str]] = []
     for line in unknown_entries:
-        open_match = OPEN_RE.match(line)
+        open_match = OPEN_RE.match(line) or OPEN_WITH_NOTE_RE.match(line)
         downgraded_match = NEW_RESOLVED_RE.match(line)
         if open_match is None and downgraded_match is None:
             misplaced_resolved = RESOLVED_RE.match(line)
@@ -1326,7 +1450,14 @@ def reconcile(args: argparse.Namespace) -> None:
                 ]
                 if len(matching_prior) == 1:
                     continue
-            raise TrackerError("unsupported new resolved or malformed open item")
+            if line.startswith("- [ ]"):
+                print(
+                    f"resolution tracker: dropped malformed new item: {line}",
+                    file=sys.stderr,
+                )
+                dropped_count += 1
+                continue
+            raise TrackerError("unsupported new resolved item")
         match = open_match or downgraded_match
         assert match is not None
         matching_prior_open = [
@@ -1353,7 +1484,17 @@ def reconcile(args: argparse.Namespace) -> None:
         if item["id"] in known_state_ids:
             continue
         known_state_ids.add(item["id"])
-        verification_suffix = " [검증 필요]" if downgraded_match else ""
+        new_items.append((item, " [검증 필요]" if downgraded_match else ""))
+
+    if len(new_items) > NEW_OPEN_LIMIT:
+        new_items.sort(key=lambda new: "높중낮".index(new[0]["priority"]))
+        for item, _ in new_items[NEW_OPEN_LIMIT:]:
+            print(
+                "resolution tracker: left out new item over the daily limit: "
+                f"{item['text']} — {item['project']} — {item['priority']}",
+                file=sys.stderr,
+            )
+    for item, verification_suffix in new_items[:NEW_OPEN_LIMIT]:
         canonical_lines.extend(
             (
                 f"- [ ] {item['text']} — {item['project']} — "
@@ -1377,9 +1518,18 @@ def reconcile(args: argparse.Namespace) -> None:
     next_items = open_items + resolved_items[:RESOLVED_LIMIT]
 
     replacement = ["### 미완료 항목", *canonical_lines]
+    if dropped_count:
+        replacement.extend(
+            (
+                "",
+                f"_(형식에 맞지 않는 {dropped_count}줄 제외, see logs/summary.log)_",
+            )
+        )
     if section_end < len(lines):
         replacement.append("")
     validated_lines = lines[:section_start] + replacement + lines[section_end:]
+    # The heading is lost when the model puts it inside the incomplete section.
+    _daily_date(validated_lines)
     validated = "\n".join(validated_lines).rstrip() + "\n"
     next_state = {"schema": SCHEMA, "items": next_items}
     state_bytes = (
@@ -1395,7 +1545,6 @@ def build_parser() -> argparse.ArgumentParser:
     prepare_parser = subparsers.add_parser("prepare")
     prepare_parser.add_argument("--summary", required=True)
     prepare_parser.add_argument("--prior-summary")
-    prepare_parser.add_argument("--prepared-on")
     prepare_parser.add_argument("--state", required=True)
     prepare_parser.add_argument("--manifest", required=True)
     prepare_parser.add_argument("--context", required=True)
@@ -1406,6 +1555,10 @@ def build_parser() -> argparse.ArgumentParser:
     carryover_parser.add_argument("--state", required=True)
     carryover_parser.add_argument("--output", required=True)
     carryover_parser.set_defaults(handler=carryover)
+    for item_parser in (prepare_parser, carryover_parser):
+        item_parser.add_argument("--prepared-on")
+        item_parser.add_argument("--max-age-days", type=int)
+        item_parser.add_argument("--closed-items")
     reconcile_parser = subparsers.add_parser("reconcile")
     reconcile_parser.add_argument("--generated", required=True)
     reconcile_parser.add_argument("--manifest", required=True)

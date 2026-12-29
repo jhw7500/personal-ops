@@ -16,14 +16,13 @@ SSH 이슈 알림은 일반 사용자로 상태만 조회한다. 도구별 영�
 | `host-power-telemetry.sh` · `.service` · `.timer` | 1분마다 패키지 온도·스로틀 누적·현재 PL을 journal(`-t host-power-telemetry`)에 기록. 재발 시 `journalctl -b -1 -t host-power-telemetry`. `host-power-limit.service`가 활성일 때만 PL이 목표와 다르면 `DRIFT`를 기록하고 다시 건다(유닛을 멈추면 재적용도 멈춘다) | systemd timer, 1분 |
 | `host-bios-preflight.sh` | BIOS/ME 업데이트 착수 전 준비 상태 GO/NO-GO 점검 | 수동, 읽기 전용 |
 | `host-bios-postcheck.sh` | BIOS/ME 업데이트 직후 기준선 대조 검증 | 수동, 읽기 전용 |
-| `ssh-issue-reminder.py` · `ssh-issue-reminder-profile.sh` | 다음 재부팅 이후 매 대화형 SSH 로그인에 미완료 GitHub 이슈 표시 | 사용자 `.profile`, 읽기 전용 조회 |
+| `ssh-issue-reminder.py` · `ssh-issue-reminder-profile.sh` | 매 대화형 SSH 로그인에 미완료 GitHub 이슈(다음 재부팅 이후)와 오래된 백업 표시 | 사용자 `.profile`, 읽기 전용 조회 |
 | `user-resource-limit.sh` | systemd user slice 로 특정 계정의 CPU·메모리·스왑·디스크 IOPS 를 퍼센트로 제한 | 수동 (`apply`/`plan`/`status`/`remove`) |
-| `wlan/wlan_watchdog.sh` | wlan0 자동 복구 워치독 (rtw88 펌웨어 행 대응) | systemd 상주 |
+| `wlan/wlan_watchdog.sh` | wlan0 자동 복구 워치독 (rtw88 펌웨어 행 대응). 손으로 한 번 복구하려면 `sudo bash scripts/wlan/wlan_watchdog.sh --once` (무선 동글만 다시 연결) | systemd 상주 |
 | `wlan/wlan_watchdog_install.sh` | 위 워치독 설치 + 지금 죽어 있는 링크 즉시 복구 | 수동 1회 |
 | `wlan/wlan-watchdog.service` | 워치독 유닛 파일 | install 스크립트가 배포 |
 | `wlan/wlan_diag.sh` · `wlan_diag2.sh` | wlan0 진단 덤프 (`/tmp/wlan_diag*.txt`) | 수동 |
 | `wlan/wlan_fix_lps.sh` · `wlan_fix_lps_rollback.sh` | RTL8822CU 절전(LPS) 펌웨어 hang 근본 수정과 롤백 | 수동 |
-| `wlan/wlan_reset.sh` | wlan0 인터페이스 재기동 | 수동 |
 
 ## BIOS/ME 업데이트 점검
 
@@ -112,6 +111,20 @@ SSH_CONNECTION/SSH_TTY, 실제 입출력 TTY가 모두 있어야 실행한다.
 - enabled: false이면 조회와 표시를 중지한다.
 - activate_after_boot: 설치 당시 boot ID. 이 부팅에는 알리지 않고 다음 부팅부터 접속마다 조회한다.
 - issues: repo, 양의 정수 number, 제어문자 없는 짧은 label 목록이다.
+- backups: 생략할 수 있다. 매일 도는 백업의 label, 로그 절대 경로 log, 성공 줄의 시작 문구 success,
+  허용 시간 max_age_hours(1~720) 목록이다.
+
+백업은 로그에서 `[YYYY-MM-DD HH:MM:SS] <success로 시작하는 문구>` 형식의 마지막 줄을 찾는다.
+그 시각이 허용 시간보다 오래됐거나 미래이거나, 성공 줄이나 로그가 없으면 [백업 알림]을 표시한다.
+로그는 끝의 64KB만 읽고, 로그 원문은 출력하지 않는다. 정상이면 아무것도 표시하지 않는다.
+백업이 실패한 직후가 아니라 허용 시간이 지난 뒤부터 표시한다. 재부팅 여부나 GitHub 상태와 무관하다.
+
+```json
+"backups": [
+  {"label": "공용 폴더 백업", "log": "/home/user/.local/state/envsync/backup.log",
+   "success": "rsync exit=0", "max_age_hours": 26}
+]
+```
 
 2026-09-12 설정 대상:
 
@@ -170,7 +183,15 @@ RTL8822CU(`rtw88_8822cu`) 가 접속 15~25분 뒤 펌웨어 응답 불능이 되
 sudo ./wlan/wlan_watchdog_install.sh          # 설치 + 즉시 복구
 journalctl -u wlan-watchdog -f                # 로그
 sudo systemctl disable --now wlan-watchdog    # 중지
+sudo systemctl restart wlan-watchdog          # 스크립트를 고친 뒤 반영
 ```
+
+동글은 필요할 때만 꽂아 써도 된다. 빠져 있으면 한 번만 기록하고, 꽂힐 때까지 복구를 시도하지 않고
+기다린다. 1시간마다 남기는 생존 기록은 그대로 남는다. 다시 꽂힌 것은 USB 장치 번호로 알아채며,
+최후 안전망(30분)은 그때부터 세고 그 전에 난 커널 오류는 판정에 쓰지 않는다.
+
+테스트는 `bash tests/test-wlan-watchdog.sh` 로 돌린다. `bwrap` 안에서 가짜 USB 상태로 실행하므로
+root 권한과 동글이 필요 없다.
 
 ### 유닛 파일의 경로는 설치 시점에 정해진다
 

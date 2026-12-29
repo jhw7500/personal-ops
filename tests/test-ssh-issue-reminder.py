@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -165,6 +166,110 @@ class ReminderTests(unittest.TestCase):
                 self.assertIn("설정 확인 불가", output)
                 self.assertNotIn("\x1b", output)
                 self.settings["issues"][0] = original
+
+    def add_backup(self, *lines, **changes):
+        """Each line is (hours ago, message) as the backup scripts log it."""
+        log = self.root / "backup.log"
+        log.write_text("".join(
+            f"[{datetime.now() - timedelta(hours=hours):%Y-%m-%d %H:%M:%S}] {message}\n"
+            for hours, message in lines), encoding="utf-8")
+        self.settings["backups"] = [{
+            "label": "공용 폴더 백업", "log": str(log), "success": "rsync exit=0",
+            "max_age_hours": 26, **changes,
+        }]
+        self.save_settings()
+        return log
+
+    CLOSED = {57: "CLOSED", 153: "CLOSED"}
+
+    def test_recent_backup_success_is_silent(self):
+        self.add_backup((49, "rsync exit=0"), (25, "rsync exit=0"))
+        self.assertEqual("", self.render(self.CLOSED)[0])
+
+    def test_old_backup_success_warns_even_when_all_issues_are_closed(self):
+        self.add_backup((51, "rsync exit=0"), (27, "rsync exit=0"))
+        output, _ = self.render(self.CLOSED)
+        last = datetime.now() - timedelta(hours=27)
+        self.assertIn("공용 폴더 백업", output)
+        self.assertIn(f"{last:%Y-%m-%d}", output)
+        self.assertIn("26시간", output)
+        self.assertIn("backup.log", output)
+
+    def test_failed_or_unfinished_runs_do_not_count_as_success(self):
+        for message in ("rsync exit=23", "backup /a -> /b", "FAILED: rsync exit=0"):
+            with self.subTest(message=message):
+                self.add_backup((50, "rsync exit=0"), (2, message))
+                self.assertIn("공용 폴더 백업", self.render(self.CLOSED)[0])
+
+    def test_log_without_success_or_missing_log_warns(self):
+        log = self.add_backup((2, "backup disk not mounted"))
+        self.assertIn("성공 기록이 없습니다", self.render(self.CLOSED)[0])
+        log.unlink()
+        self.assertIn("로그를 읽을 수 없습니다", self.render(self.CLOSED)[0])
+
+    def test_success_dated_in_the_future_warns(self):
+        self.add_backup((-48, "rsync exit=0"))
+        self.assertIn("공용 폴더 백업", self.render(self.CLOSED)[0])
+
+    def test_success_is_found_at_the_end_of_a_long_log(self):
+        log = self.add_backup((1, "rsync exit=0"))
+        log.write_text("rsync: warning\n" * 20000 + log.read_text(encoding="utf-8"), encoding="utf-8")
+        self.assertEqual("", self.render(self.CLOSED)[0])
+
+    def test_backup_warning_never_prints_log_text(self):
+        log = self.add_backup((50, "rsync exit=0 secret-token\x1b[2J"))
+        with log.open("ab") as stream:
+            stream.write(b"[2026-99-99 99:99:99] rsync exit=0\n\xff\xfe secret-token\n")
+        output, _ = self.render(self.CLOSED)
+        self.assertIn("공용 폴더 백업", output)
+        self.assertNotIn("secret-token", output)
+        self.assertNotIn("\x1b", output)
+
+    def test_backup_warning_needs_neither_reboot_nor_boot_id_nor_github(self):
+        self.add_backup((50, "rsync exit=0"))
+        self.boot.write_text(OLD_BOOT, encoding="utf-8")
+        output, count = self.render()
+        self.assertEqual(0, count)
+        self.assertIn("공용 폴더 백업", output)
+        self.boot.unlink()
+        self.assertIn("공용 폴더 백업", self.render()[0])
+
+    def test_backup_warning_comes_before_slow_github_queries(self):
+        self.add_backup((50, "rsync exit=0"))
+        output = io.StringIO()
+        seen = []
+
+        def github(command, **kwargs):
+            seen.append(output.getvalue())
+            return subprocess.CompletedProcess(command, 0, '{"state":"OPEN"}')
+
+        with patch.object(self.module.subprocess, "run", side_effect=github):
+            self.module.show_reminders(self.config, self.boot, output)
+        self.assertEqual(2, len(seen))
+        for text in seen:
+            self.assertIn("공용 폴더 백업", text)
+
+    def test_disabled_reminder_hides_backup_warning(self):
+        self.add_backup((50, "rsync exit=0"))
+        self.settings["enabled"] = False
+        self.save_settings()
+        self.assertEqual(("", 0), self.render())
+
+    def test_invalid_backup_settings_are_rejected(self):
+        for change in ({"label": "bad\x1b[2J"}, {"label": ""}, {"log": "relative.log"},
+                       {"log": "/tmp/bad\x1b[2J"}, {"success": ""}, {"success": 0},
+                       {"max_age_hours": 0}, {"max_age_hours": True}, {"max_age_hours": "26"}):
+            with self.subTest(change=change):
+                self.add_backup((1, "rsync exit=0"), **change)
+                output, count = self.render()
+                self.assertEqual(0, count)
+                self.assertIn("설정 확인 불가", output)
+                self.assertNotIn("\x1b", output)
+        for backups in ({}, "x", ["x"], [{}]):
+            with self.subTest(backups=backups):
+                self.settings["backups"] = backups
+                self.save_settings()
+                self.assertIn("설정 확인 불가", self.render()[0])
 
     def test_main_requires_ssh_and_both_terminal_streams(self):
         combinations = [
