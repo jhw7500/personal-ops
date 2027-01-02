@@ -3,7 +3,7 @@
 # Managed by personal-ops (projects/personal-ops/session-summary/)
 #
 # crontab:
-#   0 9 * * *    /home/jhw/ai/opencode/projects/personal-ops/session-summary/session-summary.sh
+#   30 6 * * *   /home/jhw/ai/opencode/projects/personal-ops/session-summary/session-summary.sh
 #   10 9 * * 3   /home/jhw/ai/opencode/projects/personal-ops/session-summary/session-summary.sh rotate
 #   10 15 * * *  /home/jhw/ai/opencode/projects/personal-ops/session-summary/session-summary.sh retry
 #
